@@ -2,7 +2,8 @@
 //!
 //! [`FlatbufferClient`] is intended for continuous raw RGB video. The existing
 //! [`HyperionClient`] sends independent JPEG images through the HTTP JSON API,
-//! which Hyperion limits to 25 updates per second.
+//! which Hyperion limits to 25 updates per second. The HTTP client works with
+//! both Hyperion.NG and `HyperHDR`.
 
 mod flatbuffer;
 
@@ -68,7 +69,8 @@ impl HyperionClient {
     ///
     /// # Errors
     ///
-    /// Returns an error if the JSON API endpoint cannot be derived from the base URL.
+    /// Returns an error if the JSON API endpoint cannot be derived from the base
+    /// URL or the HTTP client cannot be initialized.
     pub fn new(config: ClientConfig) -> Result<Self, Error> {
         if !(1..=100).contains(&config.jpeg_quality) {
             return Err(Error::InvalidJpegQuality(config.jpeg_quality));
@@ -82,8 +84,18 @@ impl HyperionClient {
             .join("json-rpc/input/image")
             .map_err(Error::InvalidEndpoint)?;
 
+        // HyperHDR's HTTP server only reads the request body when the header is
+        // spelled exactly `Content-Length`, even though HTTP header names are
+        // case-insensitive. hyper sends lowercase names by default, which makes
+        // HyperHDR reject every image as a parse error. Title-case names are
+        // equally valid for Hyperion.NG.
+        let http = HttpClient::builder()
+            .http1_title_case_headers()
+            .build()
+            .map_err(Error::HttpClient)?;
+
         Ok(Self {
-            http: HttpClient::new(),
+            http,
             endpoint,
             config,
         })
@@ -190,6 +202,9 @@ pub enum Error {
     /// JPEG encoding failed.
     #[error("failed to encode captured image: {0}")]
     Encode(image::ImageError),
+    /// The HTTP client could not be initialized.
+    #[error("failed to initialize the HTTP client: {0}")]
+    HttpClient(reqwest::Error),
     /// The HTTP request failed.
     #[error("Hyperion request failed: {0}")]
     Transport(reqwest::Error),
