@@ -18,6 +18,10 @@ on port 19400 and sends packed RGB frames without JPEG or Base64 conversion.
 The HTTP `/json-rpc/input/image` transport remains available as a compatibility
 fallback; it encodes each frame as JPEG and is limited by Hyperion to 25 FPS.
 
+Both transports work with Hyperion.NG and HyperHDR. HyperHDR's HTTP server only
+reads a request body when the header is spelled exactly `Content-Length`, so the
+JSON image client sends title-case HTTP/1.1 header names.
+
 ## Develop on macOS
 
 The Rust toolchain is the only required macOS dependency:
