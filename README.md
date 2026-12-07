@@ -194,17 +194,23 @@ defaults to `mediatek`, so `--capture` can be omitted.
 
 | Option | Values | Notes |
 | --- | --- | --- |
-| `--mtk-capture-point` / `HYPERION_MTK_CAPTURE_POINT` | `output` (default), `source` | See below. |
+| `--mtk-capture-point` / `HYPERION_MTK_CAPTURE_POINT` | `auto` (default), `source`, `output` | See below. |
 | `--output-height` / `HYPERION_OUTPUT_HEIGHT` | default 180 | Width follows 16:9, rounded to a multiple of 16. |
 | `--fps` / `HYPERION_FPS` | up to 60 | Capture blocks until the next frame, so 60 is the ceiling at `output`, 30 at `source`. |
 
-- **`output`** is the TV's processed picture after its HDR tone mapping, picture
-  mode, and motion processing. It runs at 60 fps, and the lights follow exactly
-  what the panel shows.
-- **`source`** is the incoming signal before TV processing: 10-bit PQ/BT.2020
-  YCbCr for HDR10 and Dolby Vision. The backend tone-maps it to SDR BT.709
-  with the same curve as the KMS shader (203-nit reference white, ACES fitted).
-  It delivers every other input frame (30 fps for a 60 Hz input).
+- **`source`** is the incoming signal before TV processing, as 10-bit YCbCr.
+  The backend reads the input's HDR type from MediaTek's picture-quality HAL
+  once a second. SDR is decoded as BT.709. HDR10, HDR10+ and Dolby Vision
+  arrive as PQ/BT.2020 and are tone-mapped to SDR BT.709 with the same curve
+  as the KMS shader (203-nit reference white, ACES fitted). It delivers every
+  other input frame (30 fps for a 60 Hz input), and only while the input is on
+  screen.
+- **`output`** is the TV's final picture, including its on-screen overlays, at
+  60 fps. With HDR or Dolby Vision input it is panel drive data (backlight
+  boosted, LCD values lowered), so it captures dim and grey.
+- **`auto`** uses `source` and falls back to `output` while the input isn't on
+  screen (TV menus, the TV's own apps), retrying the source every 10 seconds.
+  The agent logs which one it uses.
 
 The DIP scales in hardware, but the result is read from uncached memory, so
 keep frames small. 160x90 costs 0.3 ms per frame and 640x360 about 4 ms; above
@@ -213,8 +219,10 @@ each use about 3% of one core. Protected content over HDMI (HDCP, including
 Dolby Vision from an Apple TV) captures normally. DRM apps running on the TV
 itself have not been tested and may come back black.
 
-The process lives as long as the adb shell that started it, and it has to be
-restarted after a TV reboot. Each HAL failure closes the session and the next
+Started by hand like this, the process lives as long as the adb shell that
+started it. For a permanent setup that survives reboots, use the Android TV app
+in [`packaging/android-tv`](packaging/android-tv/README.md). It bundles the
+agent, starts it at boot through the TV's own adb, and restarts it when needed. Each HAL failure closes the session and the next
 tick reopens it, so a restarted HAL service or a temporarily refused source
 doesn't end the agent.
 

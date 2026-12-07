@@ -54,6 +54,14 @@ android-deploy: android-build
     adb ${ADB_SERIAL:+-s "$ADB_SERIAL"} push target/{{android_target}}/release/hyperion-capture /data/local/tmp/hyperion-capture
     adb ${ADB_SERIAL:+-s "$ADB_SERIAL"} shell chmod 755 /data/local/tmp/hyperion-capture
 
+# Build the Android TV app that bundles and supervises the agent (needs JDK 17 and the Android SDK).
+android-app: android-build
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export ANDROID_HOME="${ANDROID_HOME:-$HOME/Library/Android/sdk}"
+    cd packaging/android-tv && ./gradlew --no-daemon assembleRelease
+    echo "built packaging/android-tv/app/build/outputs/apk/release/app-release.apk"
+
 # Run the deployed agent on the TV in the foreground, e.g. `just android-run --hyperion-url http://hyperhdr.local:8090/ --fps 60`.
 android-run *args:
     #!/usr/bin/env bash
