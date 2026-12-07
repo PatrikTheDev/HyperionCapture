@@ -94,8 +94,7 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let frame_interval = Duration::from_secs_f64(1.0 / f64::from(cli.fps));
-    let duration_ms =
-        u32::try_from(frame_interval.as_millis().saturating_mul(3)).unwrap_or(u32::MAX);
+    let duration_ms = frame_duration_ms(frame_interval);
     let mut ticker = interval(frame_interval);
     ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut reported_dimensions = None;
@@ -182,5 +181,33 @@ impl RepeatedError {
     /// Clears the error state; true when there was an error to clear.
     fn cleared(&mut self) -> bool {
         self.last.take().is_some()
+    }
+}
+
+/// Shortest time each frame stays valid in Hyperion.
+const MIN_FRAME_DURATION: Duration = Duration::from_secs(2);
+
+/// How long Hyperion keeps each frame. Three frame intervals alone is too tight:
+/// a source can deliver frames more slowly than the configured rate (the MediaTek
+/// source point yields every other input frame, and skipped ticks stretch the gap
+/// to about 50 ms at 60 fps). When the input expires, Hyperion switches the LED
+/// device off and on again for every gap. A stopped stream still clears at once,
+/// because the client disconnects.
+fn frame_duration_ms(frame_interval: Duration) -> u32 {
+    let duration = frame_interval.saturating_mul(3).max(MIN_FRAME_DURATION);
+    u32::try_from(duration.as_millis()).unwrap_or(u32::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_duration_has_a_floor() {
+        assert_eq!(
+            frame_duration_ms(Duration::from_secs_f64(1.0 / 60.0)),
+            2_000
+        );
+        assert_eq!(frame_duration_ms(Duration::from_secs(1)), 3_000);
     }
 }
