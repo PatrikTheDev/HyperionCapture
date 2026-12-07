@@ -23,6 +23,8 @@ object AgentSupervisor {
     private const val ADB_HOST = "127.0.0.1"
     private const val ADB_PORT = 5555
     private const val TICK_MS = 10_000L
+    private const val INTERACTIVE_TICK_MS = 2_000L
+    private val ORIGIN = Regex("capture source changed origin=(.+)$")
     private const val CONNECT_TIMEOUT_MS = 5_000
     private const val SOCKET_TIMEOUT_MS = 60_000
     private const val ASSET = "hyperion-capture"
@@ -33,12 +35,29 @@ object AgentSupervisor {
     private const val EXECUTABLE_MODE = 493 // 0755
     private val ANSI = Regex("\u001B\\[[0-9;]*m")
 
+    /** Agent lifecycle as shown by the settings screen. */
+    enum class AgentState { Unknown, Disabled, NotConfigured, Starting, Running }
+
     /** Snapshot shown by the settings screen. */
-    data class Status(val adb: String, val agent: String, val logTail: String)
+    data class Status(
+        val adbConnected: Boolean = false,
+        val adb: String = "Not started",
+        val agentState: AgentState = AgentState.Unknown,
+        val agent: String = "Unknown",
+        /** The agent's latest "capture source changed" origin, e.g. "source point, HDR10". */
+        val origin: String? = null,
+        /** True when the agent's most recent log line is a failed publish to Hyperion. */
+        val publishFailing: Boolean = false,
+        val logTail: String = "",
+    )
 
     @Volatile
-    var status = Status("Not started", "Unknown", "")
+    var status = Status()
         private set
+
+    /** Set while the settings screen is visible, to refresh status more often. */
+    @Volatile
+    var interactive = false
 
     private val lock = Object()
     private var thread: Thread? = null
@@ -62,16 +81,25 @@ object AgentSupervisor {
         synchronized(lock) { lock.notifyAll() }
     }
 
+    @Volatile
+    private var restartRequested = false
+
+    /** Restarts the agent on the next tick (which runs immediately). */
+    fun restart() {
+        restartRequested = true
+        poke()
+    }
+
     private fun loop() {
         while (true) {
             try {
                 tick()
             } catch (e: Exception) {
                 Log.w(TAG, "supervisor tick failed", e)
-                status = status.copy(adb = describe(e))
+                status = status.copy(adbConnected = false, adb = describe(e))
                 closeConnection()
             }
-            synchronized(lock) { lock.wait(TICK_MS) }
+            synchronized(lock) { lock.wait(if (interactive) INTERACTIVE_TICK_MS else TICK_MS) }
         }
     }
 
@@ -84,21 +112,32 @@ object AgentSupervisor {
 
         if (!wanted) {
             if (pid.isNotEmpty()) stopAgent(adb)
-            status = status.copy(agent = if (config.enabled) "Not started: $error" else "Disabled")
+            status = if (config.enabled) {
+                status.copy(agentState = AgentState.NotConfigured, agent = error ?: "Not configured")
+            } else {
+                status.copy(agentState = AgentState.Disabled, agent = "Disabled")
+            }
         } else {
             val arguments = config.arguments().joinToString(" ") { quote(it) }
             val binaryChanged = ensureBinary(adb, runningPid = pid)
             val startedWith = adb.run("cat $REMOTE_ARGS 2>/dev/null || true")
-            if (pid.isEmpty() || binaryChanged || startedWith != arguments) {
+            val restart = restartRequested.also { restartRequested = false }
+            if (pid.isEmpty() || binaryChanged || restart || startedWith != arguments) {
                 if (pid.isNotEmpty()) stopAgent(adb)
                 startAgent(adb, arguments)
-                status = status.copy(agent = "Starting")
+                status = status.copy(agentState = AgentState.Starting, agent = "Starting", origin = null)
             } else {
-                status = status.copy(agent = "Running (pid $pid)")
+                status = status.copy(agentState = AgentState.Running, agent = "Running (pid $pid)")
             }
         }
-        val log = adb.run("tail -n 8 $REMOTE_LOG 2>/dev/null || true")
-        status = status.copy(logTail = log.replace(ANSI, ""))
+        val log = adb.run("tail -n 8 $REMOTE_LOG 2>/dev/null || true").replace(ANSI, "")
+        val originLine = adb.run("grep 'capture source changed' $REMOTE_LOG 2>/dev/null | tail -n 1 || true")
+        status = status.copy(
+            logTail = log,
+            origin = ORIGIN.find(originLine.replace(ANSI, "").trim())?.groupValues?.get(1) ?: status.origin,
+            publishFailing = log.lineSequence().lastOrNull { it.isNotBlank() }
+                ?.contains("failed to publish frame") == true,
+        )
     }
 
     private fun connection(): Dadb {
@@ -116,7 +155,7 @@ object AgentSupervisor {
         val user = created.shell("id -u").output.trim()
         check(user == "2000") { "adb shell runs as uid $user, expected shell (2000)" }
         dadb = created
-        status = status.copy(adb = "Connected as shell")
+        status = status.copy(adbConnected = true, adb = "Connected as shell")
         return created
     }
 
@@ -165,8 +204,18 @@ object AgentSupervisor {
         Log.i(TAG, "started agent: $arguments")
     }
 
+    /**
+     * Stops the agent with SIGTERM so it closes its HAL capture session (the HAL
+     * keeps a killed client's session, and they run out), waits up to 3 seconds,
+     * and only then falls back to SIGKILL.
+     */
     private fun stopAgent(adb: Dadb) {
-        adb.run("pids=\$(pidof hyperion-capture); [ -z \"\$pids\" ] || kill \$pids")
+        adb.run(
+            "pids=\$(pidof hyperion-capture); [ -z \"\$pids\" ] && exit 0; kill \$pids; " +
+                "for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do " +
+                "pidof hyperion-capture >/dev/null || exit 0; sleep 0.2; done; " +
+                "kill -9 \$(pidof hyperion-capture) 2>/dev/null; true",
+        )
     }
 
     private fun closeConnection() {

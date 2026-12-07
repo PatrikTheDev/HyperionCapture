@@ -78,7 +78,20 @@ Run these from a computer that already has adb access to the TV.
 
 ## Settings
 
-The settings screen is D-pad friendly. Every field can also be set from adb:
+The settings screen is built with Compose for TV and Material 3 (`androidx.tv:tv-material`).
+The left pane shows live status: whether frames reach Hyperion, the current
+capture source (for example "Input signal · Dolby Vision"), the target, and the
+agent's last log lines. The right pane is a list of settings driven by the
+D-pad: capture on/off, the Hyperion server (host and port dialog), the capture
+source, and frame rate, resolution and priority as stepped sliders that move
+with left and right. Changes apply after a short pause, which restarts the
+agent.
+
+Protected (HDCP) input can't be captured: the screen then shows "Protected
+content: capture blocked", and capture resumes on its own when the protected
+source stops.
+
+Every field can also be set from adb:
 
 ```sh
 adb shell am start -n io.github.patrikthedev.hyperioncapture/.MainActivity \

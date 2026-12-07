@@ -1,6 +1,7 @@
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
+    id("org.jetbrains.kotlin.plugin.compose")
 }
 
 // The agent is the Rust `hyperion-capture` binary built by `just android-build`.
@@ -34,10 +35,17 @@ android {
 
     buildTypes {
         release {
-            isMinifyEnabled = false
+            // R8 strips the unused parts of Compose and the icon set.
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
             // Sideloaded build; replace with a real key before distributing.
             signingConfig = signingConfigs.getByName("debug")
         }
+    }
+
+    buildFeatures {
+        compose = true
     }
 
     compileOptions {
@@ -63,4 +71,13 @@ tasks.named("preBuild") { dependsOn(copyAgent) }
 
 dependencies {
     implementation("dev.mobile:dadb:2.0.0")
+
+    val composeBom = platform("androidx.compose:compose-bom:2025.10.01")
+    implementation(composeBom)
+    implementation("androidx.activity:activity-compose:1.11.0")
+    implementation("androidx.compose.foundation:foundation")
+    implementation("androidx.compose.ui:ui")
+    implementation("androidx.compose.material:material-icons-extended")
+    // Material 3 components designed for TV (focus, D-pad, 10-foot sizing).
+    implementation("androidx.tv:tv-material:1.0.1")
 }
