@@ -222,6 +222,23 @@ include the TV's on-screen overlays (input banner, Dolby Vision badge).
 The source point only has frames while the input is on screen. With a TV menu
 or app in front, `captureOnce` times out after 1 s (HAL error 19).
 
+### Protected input and session leaks
+
+- **Error 31 means protected content.** With an Apple TV connected directly,
+  `captureOnce` fails with `CaptureReturn` 31 (sub-HAL error 5) at every capture
+  point, and the render HAL's `GetCaptureInfo` reports `bIsSecurity = 1`. TCL's
+  own screenshot code treats 31 as "source is secure, cannot be captured". The
+  same Apple TV through an HDMI splitter captures normally (`bIsSecurity = 0`),
+  presumably because of how the splitter negotiates HDCP. The agent reports
+  this as "protected input (HDCP)" and retries twice a second.
+- **The HAL keeps a killed client's session open.** Each `open` without a
+  matching `close` uses up a session (IDs count up from `0x73000000`). After
+  nine leaked sessions, every capture failed with error 31. The agent closes
+  its session when it gets SIGTERM, and the app stops it with SIGTERM before
+  falling back to SIGKILL. Leaked sessions can be released with
+  `service call vendor.mediatek.hardware.capture.ICapture/default 3 i32 <id>`
+  (`close`, transaction 3), or by rebooting.
+
 ## Render HAL (`vendor.mediatek.hardware.render.IRender`)
 
 Also reachable from shell. Methods probed:
@@ -232,24 +249,50 @@ Also reachable from shell. Methods probed:
   not secure); other values return error 8. None reports the input resolution.
 - `GetAvailableRenderCustomizedParamKeys` (code 115) returns an empty list.
 
-## Ambilight engine (not usable)
+## Ambilight and ambient-light engines (not usable without root)
 
-The SoC has a hardware ambilight block in its display driver (probably meant for
-TV makers with ambient-light products; Philips Android TVs use MediaTek SoCs, but
-that connection is an inference):
+The DRM driver (`/vendor_dlkm/lib/modules/mediatek-drm-tv.ko`, unstripped, with
+`.BTF` type info) has two separate features. The module is world-readable but
+SELinux blocks `adb pull`; `adb exec-out cat` works.
 
-- The DRM driver exposes `/sys/devices/platform/mediatek-drm-tv-kms/mtk_dbg/ambilight`,
-  which is write-only and root-only (`--w------- root`).
-- The render HAL has `GetCustomizedAttrAmbiLightData(int, {4 x char16})` (code 138),
-  returning a status plus 9 ints. Shell can call it, and it reaches the kernel's
-  `mtk_tv_drm_ambilight_get_data`, but the engine isn't configured on this
-  model: the kernel logs `DRAM write done timeout`, then `window not supported`
-  and `Buffer failed`, and every reply is zeros.
-- There is no setter in the HAL and no customized parameter key, so enabling it
-  would need root (the sysfs node) and probably panel/device-tree configuration.
+### "Ambilight": window statistics from local dimming
 
-It isn't needed anyway: the DIP capture at 160x90 already costs about 0.3 ms
-of CPU per frame.
+- ioctl `MTK_TV_GET_AMBILIGHT_DATA` → `mtk_tv_drm_ambilight_get_data`, also
+  reachable from shell through the render HAL's
+  `GetCustomizedAttrAmbiLightData` (transaction 138).
+- Argument `struct drm_mtk_tv_ambilight_data` (44 bytes): `vidwin_rect`
+  (x, y, w, h as 16-bit values) and `pixels_report` (nine 32-bit values:
+  `RCrMin`, `RCrMax`, `GYMin`, `GYMax`, `BCbMin`, `BCbMax`, `RCrSum`, `GYSum`,
+  `BCbSum`). In other words: the average colour (plus min/max) of one window,
+  one call per LED zone.
+- The data comes from the **local-dimming (LDM) algorithm's shared memory**
+  ("LDM phyAddress", "Local Diming Physical Address/Size = 0",
+  "ALG is not enable"). On the 55C7L the calls return zeros, and the kernel logs
+  `DRAM write done timeout`, `window not supported` and `Buffer failed`: the
+  LDM statistics this relies on aren't running on this model.
+- `/sys/devices/platform/mediatek-drm-tv-kms/mtk_dbg/ambilight` is a write-only,
+  root-only debug hook (`ambilight_store`) for the same path.
+
+### "Ambient light": a hardware block-statistics engine
+
+- ioctl `MTK_TV_GET_AMBIENTLIGHT_DATA` → `mtk_video_ambientlight_get_data`.
+  `struct drm_mtk_tv_ambientlight_data` is a single `amb_dma_fd`: the driver
+  returns a **DMA-BUF** that the hardware ("AUL" unit) fills with statistics.
+- It's configured by `hwregAmbientFrameInfo { ambientType (AMBIENT_TYPE_VIDEO |
+  AMBIENT_TYPE_GOP), framewidth, frameheight, blockwidth, blockheight }`: the
+  video plane (or the OSD plane) is averaged over a grid of blocks, which is
+  exactly what an ambilight needs.
+- It's gated by a capability flag (`global_pq/support_ambient_light`, "Not
+  support ambientlight"). Shell can't read that attribute or the kernel log,
+  so whether this TV has the block enabled is unknown.
+- Only `/dev/dri/card0` (`root:graphics 0660`) reaches the ioctl, and shell
+  isn't in `graphics`. No userspace library on the TV mentions it, so no HAL
+  exposes it.
+
+Neither is needed: the DIP capture at 160x90 costs about 0.3 ms of CPU per
+frame, and the ambient-light engine would produce the same kind of block
+averages. With root, the ambient-light ioctl would be worth a try as a
+zero-copy alternative.
 
 ## Production backend
 
