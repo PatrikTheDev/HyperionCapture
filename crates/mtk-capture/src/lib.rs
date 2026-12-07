@@ -200,6 +200,10 @@ pub enum Error {
         /// Status code or exception description.
         detail: String,
     },
+    /// The input is protected content (HDCP) and the capture engine refuses it
+    /// (`CaptureReturn` 31). This lasts as long as the protected source plays.
+    #[error("the input is protected (HDCP); the capture engine refuses it")]
+    Protected,
     /// The HAL returned a non-zero `CaptureReturn` code.
     #[error("{call}: HAL returned error code {code}")]
     Hal {

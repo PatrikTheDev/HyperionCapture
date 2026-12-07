@@ -61,6 +61,9 @@ const FORMAT_ARGB2101010: i32 = 64;
 const HAL_CAPTURE_POINT_OUTPUT: i32 = 10;
 const HAL_CAPTURE_POINT_SOURCE: i32 = 0;
 const NOMINAL_FPS: i32 = 60;
+/// `CaptureReturn` for a protected (HDCP) source; TCL's own client treats it as
+/// "source is secure, cannot be captured".
+const HAL_ERROR_PROTECTED: i32 = 31;
 
 const STATUS_OK: i32 = 0;
 // _IOWR('H', 0, struct dma_heap_allocation_data) with a 24-byte argument.
@@ -568,7 +571,7 @@ impl Capture {
                         self.source_retry_at = None;
                         Ok(frame)
                     }
-                    Err(Error::Hal { .. }) => {
+                    Err(Error::Hal { .. } | Error::Protected) => {
                         self.source_retry_at = Some(now + SOURCE_RETRY);
                         self.capture_output()
                     }
@@ -621,7 +624,14 @@ impl Capture {
     fn grab(&mut self, point: i32, format: i32) -> Result<usize, Error> {
         // captureOnce only succeeds once per setCaptureInfo, so re-arm every frame.
         self.set_capture_info(point, format)?;
-        self.call_with_id("captureOnce", TX_CAPTURE_ONCE)?;
+        self.call_with_id("captureOnce", TX_CAPTURE_ONCE)
+            .map_err(|error| match error {
+                Error::Hal {
+                    code: HAL_ERROR_PROTECTED,
+                    ..
+                } => Error::Protected,
+                other => other,
+            })?;
         let pixel_count =
             usize::try_from(u64::from(self.options.width) * u64::from(self.options.height))
                 .unwrap_or(0);

@@ -42,8 +42,9 @@ impl Publisher {
     }
 }
 
-pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
-    let mut publisher = match cli.hyperion_transport {
+/// Builds the publisher for the configured transport; it connects on the first frame.
+fn open_publisher(cli: &Cli) -> Result<Publisher, Box<dyn std::error::Error>> {
+    Ok(match cli.hyperion_transport {
         HyperionTransport::Flatbuffers => {
             let host = cli.hyperion_url.host_str().ok_or_else(|| {
                 std::io::Error::new(
@@ -65,13 +66,17 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 )
                 .into());
             }
-            let mut config = ClientConfig::new(cli.hyperion_url);
-            config.token = cli.hyperion_token;
+            let mut config = ClientConfig::new(cli.hyperion_url.clone());
+            config.token.clone_from(&cli.hyperion_token);
             config.priority = cli.priority;
             config.jpeg_quality = cli.jpeg_quality;
             Publisher::JsonImage(HyperionClient::new(config)?)
         }
-    };
+    })
+}
+
+pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
+    let mut publisher = open_publisher(&cli)?;
 
     let mut source: Box<dyn CaptureSource> = match cli.capture {
         CaptureMethod::Kms => Box::new(KmsCapture::open_with_options(
@@ -94,12 +99,24 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     let mut ticker = interval(frame_interval);
     ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut reported_dimensions = None;
+    // Repeated identical errors are logged once, so a long outage (for example
+    // protected content on the TV) can't flood the log. Recovery is logged too.
+    let mut capture_error = RepeatedError::default();
+    let mut publish_error = RepeatedError::default();
+    // Service managers and the Android TV supervisor stop the agent with SIGTERM.
+    // Returning normally drops the capture source, which releases its resources
+    // (the MediaTek HAL keeps a killed client's session open).
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     info!(fps = cli.fps, "capture pipeline started");
 
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {
                 info!("shutdown requested");
+                return Ok(());
+            }
+            _ = terminate.recv() => {
+                info!("terminate requested");
                 return Ok(());
             }
             _ = ticker.tick() => {
@@ -110,10 +127,15 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                         // releases the display and the next modesets it. Retry
                         // after the next tick so session switching cannot tear
                         // down the long-running service.
-                        warn!(%error, "failed to capture frame; will re-enumerate and retry");
+                        if capture_error.is_new(&error) {
+                            warn!(%error, "failed to capture frame; will re-enumerate and retry");
+                        }
                         continue;
                     }
                 };
+                if capture_error.cleared() {
+                    info!("capture recovered");
+                }
                 let dimensions = (frame.width(), frame.height());
                 if reported_dimensions != Some(dimensions) {
                     info!(
@@ -123,13 +145,42 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     );
                     reported_dimensions = Some(dimensions);
                 }
-                if let Err(error) = publisher
+                match publisher
                     .send_rgb8(frame.width(), frame.height(), frame.pixels(), duration_ms)
                     .await
                 {
-                    warn!(%error, "failed to publish frame");
+                    Ok(()) if publish_error.cleared() => info!("publishing to Hyperion again"),
+                    Ok(()) => {}
+                    Err(error) => {
+                        if publish_error.is_new(&error) {
+                            warn!(%error, "failed to publish frame");
+                        }
+                    }
                 }
             }
         }
+    }
+}
+
+/// Tracks the last error of one kind so it is logged once per distinct message.
+#[derive(Default)]
+struct RepeatedError {
+    last: Option<String>,
+}
+
+impl RepeatedError {
+    /// Records `error`; true when it differs from the previous one.
+    fn is_new(&mut self, error: &impl std::fmt::Display) -> bool {
+        let text = error.to_string();
+        if self.last.as_deref() == Some(text.as_str()) {
+            return false;
+        }
+        self.last = Some(text);
+        true
+    }
+
+    /// Clears the error state; true when there was an error to clear.
+    fn cleared(&mut self) -> bool {
+        self.last.take().is_some()
     }
 }
