@@ -25,6 +25,19 @@ jobs:
       - run: cargo test --workspace --all-features
       - run: python3 -m unittest discover -s packaging/decky/tests
 
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: armv7-linux-androideabi
+      - uses: Swatinem/rust-cache@v2
+      # Lints the MediaTek backend's Android-only unsafe module; no NDK linker is
+      # needed because nothing is linked.
+      - run: cargo clippy --target armv7-linux-androideabi --no-default-features --all-targets -- -D warnings
+
   decky:
     runs-on: ubuntu-latest
     defaults:

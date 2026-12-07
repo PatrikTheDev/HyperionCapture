@@ -1,16 +1,22 @@
 use std::time::Duration;
 
-use hyperion_client::{ClientConfig, FlatbufferClient, FlatbufferConfig, HyperionClient};
+#[cfg(feature = "json-image")]
+use hyperion_client::{ClientConfig, HyperionClient};
+use hyperion_client::{FlatbufferClient, FlatbufferConfig};
 use tokio::time::{MissedTickBehavior, interval};
 use tracing::{info, warn};
 
 use crate::{
-    capture::{CaptureSource, KmsCapture, KmsCaptureOptions, TestPatternCapture},
+    capture::{
+        CaptureSource, KMS_DEFAULT_OUTPUT_HEIGHT, KmsCapture, KmsCaptureOptions,
+        MEDIATEK_DEFAULT_OUTPUT_HEIGHT, MediatekCapture, TestPatternCapture,
+    },
     cli::{CaptureMethod, Cli, HyperionTransport},
 };
 
 enum Publisher {
     Flatbuffers(FlatbufferClient),
+    #[cfg(feature = "json-image")]
     JsonImage(HyperionClient),
 }
 
@@ -27,6 +33,7 @@ impl Publisher {
                 .send_rgb8(width, height, pixels, duration_ms)
                 .await
                 .map_err(Into::into),
+            #[cfg(feature = "json-image")]
             Self::JsonImage(client) => client
                 .send_rgb8(width, height, pixels, duration_ms)
                 .await
@@ -49,6 +56,7 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             config.priority = cli.priority;
             Publisher::Flatbuffers(FlatbufferClient::new(config)?)
         }
+        #[cfg(feature = "json-image")]
         HyperionTransport::JsonImage => {
             if cli.fps > 25 {
                 return Err(std::io::Error::new(
@@ -70,8 +78,12 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             cli.drm_device,
             KmsCaptureOptions {
                 connector: cli.drm_connector,
-                max_output_height: cli.output_height,
+                max_output_height: cli.output_height.unwrap_or(KMS_DEFAULT_OUTPUT_HEIGHT),
             },
+        )?),
+        CaptureMethod::Mediatek => Box::new(MediatekCapture::open(
+            cli.mtk_capture_point.into(),
+            cli.output_height.unwrap_or(MEDIATEK_DEFAULT_OUTPUT_HEIGHT),
         )?),
         CaptureMethod::TestPattern => Box::new(TestPatternCapture::new(cli.width, cli.height)),
     };

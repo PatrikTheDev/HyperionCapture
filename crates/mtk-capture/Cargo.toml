@@ -1,0 +1,24 @@
+[package]
+name = "mtk-capture"
+description = "Low-level client for the MediaTek TV capture HAL (vendor.mediatek.hardware.capture)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+
+[target.'cfg(target_os = "android")'.dependencies]
+libc = "0.2"
+
+[lints.rust]
+unsafe_code = "allow"
+missing_docs = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"

@@ -1,7 +1,7 @@
 use clap::{Parser, ValueEnum};
 use url::Url;
 
-/// Capture the Linux display and publish frames to Hyperion.
+/// Capture a Linux display or a MediaTek Android TV picture and publish frames to Hyperion.
 #[derive(Clone, Debug, Parser)]
 #[command(version, about)]
 pub struct Cli {
@@ -9,6 +9,7 @@ pub struct Cli {
     #[arg(long, env = "HYPERION_URL", default_value = "http://127.0.0.1:8090/")]
     pub hyperion_url: Url,
 
+    #[cfg(feature = "json-image")]
     /// Hyperion API bearer token.
     ///
     /// Used only by the JSON image transport; Hyperion's flat-buffer protocol
@@ -47,6 +48,7 @@ pub struct Cli {
     )]
     pub fps: u16,
 
+    #[cfg(feature = "json-image")]
     /// JPEG quality used only by the JSON image transport.
     #[arg(
         long,
@@ -56,14 +58,23 @@ pub struct Cli {
     )]
     pub jpeg_quality: u8,
 
-    /// Capture source.
+    /// Capture source. Defaults to `mediatek` on Android and `kms` elsewhere.
     #[arg(
         long,
         env = "HYPERION_CAPTURE",
         value_enum,
-        default_value_t = CaptureMethod::Kms
+        default_value_t = CaptureMethod::platform_default()
     )]
     pub capture: CaptureMethod,
+
+    /// MediaTek pipeline point: the TV's processed picture or the raw input signal.
+    #[arg(
+        long,
+        env = "HYPERION_MTK_CAPTURE_POINT",
+        value_enum,
+        default_value_t = MediatekCapturePoint::Output
+    )]
+    pub mtk_capture_point: MediatekCapturePoint,
 
     /// DRM card to capture, such as /dev/dri/card0.
     #[arg(long, env = "HYPERION_DRM_DEVICE", default_value = "/dev/dri/card0")]
@@ -73,14 +84,14 @@ pub struct Cli {
     #[arg(long, env = "HYPERION_DRM_CONNECTOR")]
     pub drm_connector: Option<String>,
 
-    /// Maximum KMS output height after GPU scaling; aspect ratio is preserved.
+    /// Maximum output height after hardware scaling; aspect ratio is preserved.
+    /// Defaults to 480 for KMS and 180 for MediaTek.
     #[arg(
         long,
         env = "HYPERION_OUTPUT_HEIGHT",
-        default_value = "480",
         value_parser = clap::value_parser!(u32).range(1..=4320)
     )]
-    pub output_height: u32,
+    pub output_height: Option<u32>,
 
     /// Test-pattern width; only used with `--capture test-pattern`.
     #[arg(long, default_value = "320", value_parser = clap::value_parser!(u32).range(1..))]
@@ -95,8 +106,39 @@ pub struct Cli {
 pub enum CaptureMethod {
     /// Direct DRM/KMS capture, independent of the desktop compositor.
     Kms,
+    /// MediaTek TV capture HAL (Android TVs on MediaTek SoCs, run from adb shell).
+    Mediatek,
     /// Generated RGB frames for development and API testing.
     TestPattern,
+}
+
+impl CaptureMethod {
+    /// The production backend for the platform this binary was built for.
+    pub const fn platform_default() -> Self {
+        if cfg!(target_os = "android") {
+            Self::Mediatek
+        } else {
+            Self::Kms
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum MediatekCapturePoint {
+    /// The TV's processed picture (tone-mapped, panel refresh, 60 FPS).
+    Output,
+    /// The raw input signal before TV processing; HDR10/Dolby Vision is
+    /// tone-mapped to SDR here. Limited to half the input frame rate.
+    Source,
+}
+
+impl From<MediatekCapturePoint> for mtk_capture::CapturePoint {
+    fn from(point: MediatekCapturePoint) -> Self {
+        match point {
+            MediatekCapturePoint::Output => Self::Output,
+            MediatekCapturePoint::Source => Self::Source,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -104,5 +146,6 @@ pub enum HyperionTransport {
     /// Persistent raw RGB streaming over Hyperion's flat-buffer TCP protocol.
     Flatbuffers,
     /// Independent JPEG images over Hyperion's HTTP JSON API.
+    #[cfg(feature = "json-image")]
     JsonImage,
 }

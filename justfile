@@ -26,6 +26,40 @@ podman-build:
 run *args:
     cargo run -- {{args}}
 
+android_target := "armv7-linux-androideabi"
+
+# Lint the MediaTek Android TV build with warnings denied (needs rustup's armv7 Android target).
+android-check:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    # Use rustup's toolchain even when another cargo (e.g. Homebrew's) comes first on PATH.
+    export PATH="$(dirname "$(rustup which cargo --toolchain stable)"):$PATH"
+    cargo clippy --target {{android_target}} --no-default-features --all-targets -- -D warnings
+
+# Build the Android TV agent (needs the Android NDK; set ANDROID_NDK_HOME if not in the default SDK path).
+android-build:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export PATH="$(dirname "$(rustup which cargo --toolchain stable)"):$PATH"
+    ndk="${ANDROID_NDK_HOME:-$HOME/Library/Android/sdk/ndk/28.2.13676358}"
+    prebuilt="$(find "$ndk/toolchains/llvm/prebuilt" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+    export CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER="$prebuilt/bin/armv7a-linux-androideabi34-clang"
+    cargo build --release --target {{android_target}} --no-default-features
+    echo "built target/{{android_target}}/release/hyperion-capture"
+
+# Push the Android TV agent to /data/local/tmp (set ADB_SERIAL when several devices are connected).
+android-deploy: android-build
+    #!/usr/bin/env bash
+    set -euo pipefail
+    adb ${ADB_SERIAL:+-s "$ADB_SERIAL"} push target/{{android_target}}/release/hyperion-capture /data/local/tmp/hyperion-capture
+    adb ${ADB_SERIAL:+-s "$ADB_SERIAL"} shell chmod 755 /data/local/tmp/hyperion-capture
+
+# Run the deployed agent on the TV in the foreground, e.g. `just android-run --hyperion-url http://hyperhdr.local:8090/ --fps 60`.
+android-run *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    adb ${ADB_SERIAL:+-s "$ADB_SERIAL"} shell /data/local/tmp/hyperion-capture {{args}}
+
 # Start a persistent local Hyperion 2.2.1 deployment.
 hyperion-up:
     docker compose up --build --detach --wait hyperion

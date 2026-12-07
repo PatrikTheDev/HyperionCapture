@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/hyperion-client", "crates/kms-egl"]
+members = ["crates/hyperion-client", "crates/kms-egl", "crates/mtk-capture"]
 resolver = "3"
 
 [workspace.package]
@@ -25,16 +25,22 @@ url = { version = "2", features = ["serde"] }
 
 [package]
 name = "hyperion-capture"
-description = "Compositor-independent Linux screen capture input for Hyperion"
+description = "Compositor-independent Linux and MediaTek Android TV screen capture input for Hyperion"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+default = ["json-image"]
+# Retained HTTP JSON image transport; Android TV builds disable it.
+json-image = ["hyperion-client/json-image"]
+
 [dependencies]
 clap.workspace = true
-hyperion-client = { path = "crates/hyperion-client" }
+hyperion-client = { path = "crates/hyperion-client", default-features = false }
+mtk-capture = { path = "crates/mtk-capture" }
 drm-fourcc = "2.2"
 thiserror.workspace = true
 tokio.workspace = true
