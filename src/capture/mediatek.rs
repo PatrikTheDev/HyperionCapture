@@ -1,4 +1,5 @@
-use mtk_capture::{Capture, CaptureOptions, CapturePoint};
+use mtk_capture::{Capture, CaptureOptions, CapturePoint, FrameOrigin};
+use tracing::info;
 
 use super::{CaptureError, CaptureSource, Frame};
 
@@ -15,6 +16,7 @@ pub const DEFAULT_OUTPUT_HEIGHT: u32 = 180;
 pub struct MediatekCapture {
     options: CaptureOptions,
     session: Option<Capture>,
+    origin: Option<FrameOrigin>,
 }
 
 impl MediatekCapture {
@@ -32,6 +34,7 @@ impl MediatekCapture {
         Ok(Self {
             options,
             session: Some(session),
+            origin: None,
         })
     }
 }
@@ -51,6 +54,10 @@ impl CaptureSource for MediatekCapture {
                 return Err(unavailable(&error));
             }
         };
+        if self.origin != Some(frame.origin) {
+            info!(origin = %frame.origin, "capture source changed");
+            self.origin = Some(frame.origin);
+        }
         Frame::new(frame.width, frame.height, frame.pixels).ok_or_else(|| {
             CaptureError::Unavailable("MediaTek HAL returned a malformed frame".to_owned())
         })

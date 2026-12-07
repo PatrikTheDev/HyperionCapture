@@ -189,6 +189,39 @@ Full numbers are in [`prototype-results.md`](prototype-results.md).
   point 0 delivers exactly 30 fps (33 ms per frame). Re-arming with
   `setCaptureInfo` apparently costs one input frame at this point.
 
+### Detecting the input's HDR type
+
+The source point carries no transfer-function metadata, so SDR must not be
+decoded as PQ. MediaTek's picture-quality HAL (`vendor.mediatek.hardware.pq.IPq/default`,
+reachable from shell) reports it:
+
+- `getHdrType(int id, out EN_RETURN_VALUE[], out EN_PQ_HDR_TYPE[])` is transaction 34.
+  Arguments: `id` 0, then the two `out` array lengths.
+- The reply is the status, then the return-code array, then the type array, e.g. `[0, 1]`.
+
+| Apple TV output | Type array | Source decode |
+| --- | --- | --- |
+| 4K SDR | `[0, 0]` | BT.709 YCbCr, limited range (luma 68–940) |
+| 4K Dolby Vision | `[0, 1]` | PQ / BT.2020 |
+| 4K HDR10+ | `[0, 2]` | PQ / BT.2020 |
+
+HLG is untested. `getSignalFormatData` (transaction 55) didn't change between
+these modes. TCL's own `tcl_tv_display.getTvVideoInfo` returns a struct with
+`hdr_type`, but all zeros for every device ID tried.
+
+### Why the output point is dim with HDR
+
+With an HDR or Dolby Vision input, capture point 10 (and 9/13, which are
+identical) peaks at about 60% of full scale on bright UI, and point 11 is
+brighter but tinted warm. The source point decoded as above matches the real
+picture. The output points are panel drive data: the TV raises the backlight
+for HDR and lowers the LCD values to match. A fixed gain can't undo that,
+because it depends on content and picture settings. The output point does
+include the TV's on-screen overlays (input banner, Dolby Vision badge).
+
+The source point only has frames while the input is on screen. With a TV menu
+or app in front, `captureOnce` times out after 1 s (HAL error 19).
+
 ## Render HAL (`vendor.mediatek.hardware.render.IRender`)
 
 Also reachable from shell. Methods probed:
@@ -230,10 +263,12 @@ HyperHDR listed the TV as an active input at 60 fps.
 - DRM apps running on the TV itself (Widevine L1, secure video path). TCL's
   client refuses secure sources, so these may come back black. HDCP over HDMI
   is not a problem: protected movies from an Apple TV captured fine at 60 fps.
-- Whether the UI/OSD layer is included, and what `hwEngine` 2/3/4 and
-  capture points 9/11/13 select.
+- What `hwEngine` 2/3/4 select. (The output point includes the OSD layer;
+  points 9 and 13 match 10, and 11 is a warmer, brighter variant.)
 - How capture point 0 behaves with a non-4K input: the backend always reports
   a 3840x2160 source.
+- HLG input, and what the PQ HAL reports for it. The backend decodes any
+  non-zero HDR type as PQ.
 - Streaming mode (`startCapture` with a callback), which might lift capture
   point 0 to the full input rate. It needs a VINTF-stable callback binder.
 - Whether a normal installed app (`untrusted_app`) can reach the HAL. If not,

@@ -15,6 +15,34 @@ pub fn bgra8888_to_rgb8(bgra: &[u8], pixel_count: usize, rgb: &mut Vec<u8>) {
     }
 }
 
+/// Converts the SDR source signal to RGB8.
+///
+/// Input words use the same container as [`Hdr10Converter`] (bits 20..29 Cr,
+/// 10..19 Y, 0..9 Cb, limited range), but carry BT.709 gamma-encoded video, so
+/// only the matrix and range conversion apply. The result stays gamma-encoded,
+/// which is what Hyperion expects.
+pub fn sdr_bt709_to_rgb8(words: &[u8], pixel_count: usize, rgb: &mut Vec<u8>) {
+    rgb.clear();
+    rgb.reserve(pixel_count * 3);
+    for pixel in words.chunks_exact(4).take(pixel_count) {
+        let word = u32::from_le_bytes([pixel[0], pixel[1], pixel[2], pixel[3]]);
+        let component = |shift: u32| f32::from(u16::try_from((word >> shift) & 0x3ff).unwrap_or(0));
+        let luma = (component(10) - 64.0) / 876.0;
+        let blue_difference = (component(0) - 512.0) / 896.0;
+        let red_difference = (component(20) - 512.0) / 896.0;
+        // BT.709 YCbCr to R'G'B'.
+        let red = luma + 1.5748 * red_difference;
+        let green = luma - 0.187_3 * blue_difference - 0.468_1 * red_difference;
+        let blue = luma + 1.8556 * blue_difference;
+        rgb.extend_from_slice(&[to_u8(red), to_u8(green), to_u8(blue)]);
+    }
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // Clamped to 0..=255.
+fn to_u8(value: f32) -> u8 {
+    (value * 255.0).round().clamp(0.0, 255.0) as u8
+}
+
 const PQ_LUT_SIZE: usize = 4096;
 const SRGB_LUT_SIZE: usize = 4096;
 /// Nits mapped to linear 1.0 before tone mapping, matching the KMS shader.
@@ -152,6 +180,26 @@ mod tests {
         let mut rgb = Vec::new();
         bgra8888_to_rgb8(&[1, 2, 3, 255, 4, 5, 6, 255, 9, 9], 2, &mut rgb);
         assert_eq!(rgb, [3, 2, 1, 6, 5, 4]);
+    }
+
+    #[test]
+    fn sdr_limited_range_maps_to_full_range() {
+        let mut rgb = Vec::new();
+        let input: Vec<u8> =
+            [word(512, 64, 512), word(512, 940, 512), word(512, 502, 512)].concat();
+        sdr_bt709_to_rgb8(&input, 3, &mut rgb);
+        assert_eq!(&rgb[0..3], &[0, 0, 0]);
+        assert_eq!(&rgb[3..6], &[255, 255, 255]);
+        assert_eq!(&rgb[6..9], &[128, 128, 128]);
+    }
+
+    #[test]
+    fn sdr_chroma_sign_selects_red_or_blue() {
+        let mut rgb = Vec::new();
+        let input: Vec<u8> = [word(700, 500, 512), word(512, 500, 700)].concat();
+        sdr_bt709_to_rgb8(&input, 2, &mut rgb);
+        assert!(rgb[0] > rgb[2], "high Cr is reddish: {rgb:?}");
+        assert!(rgb[5] > rgb[3], "high Cb is bluish: {rgb:?}");
     }
 
     #[test]

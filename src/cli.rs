@@ -67,12 +67,13 @@ pub struct Cli {
     )]
     pub capture: CaptureMethod,
 
-    /// MediaTek pipeline point: the TV's processed picture or the raw input signal.
+    /// MediaTek pipeline point: the raw input signal with automatic HDR handling,
+    /// falling back to the TV's processed picture when the input isn't shown.
     #[arg(
         long,
         env = "HYPERION_MTK_CAPTURE_POINT",
         value_enum,
-        default_value_t = MediatekCapturePoint::Output
+        default_value_t = MediatekCapturePoint::Auto
     )]
     pub mtk_capture_point: MediatekCapturePoint,
 
@@ -125,16 +126,19 @@ impl CaptureMethod {
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
 pub enum MediatekCapturePoint {
-    /// The TV's processed picture (tone-mapped, panel refresh, 60 FPS).
+    /// Source when the input is shown, otherwise output (TV menus and apps).
+    Auto,
+    /// The TV's final picture at 60 FPS, including overlays; dim with HDR input.
     Output,
-    /// The raw input signal before TV processing; HDR10/Dolby Vision is
-    /// tone-mapped to SDR here. Limited to half the input frame rate.
+    /// The raw input signal; SDR, HDR10 and Dolby Vision are detected and
+    /// decoded here. Limited to half the input frame rate.
     Source,
 }
 
 impl From<MediatekCapturePoint> for mtk_capture::CapturePoint {
     fn from(point: MediatekCapturePoint) -> Self {
         match point {
+            MediatekCapturePoint::Auto => Self::Auto,
             MediatekCapturePoint::Output => Self::Output,
             MediatekCapturePoint::Source => Self::Source,
         }

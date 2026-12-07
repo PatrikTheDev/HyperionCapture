@@ -34,21 +34,27 @@ pub const MAX_OUTPUT_SIZE: (u32, u32) = (1920, 1080);
 /// Where in the display pipeline frames are taken.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum CapturePoint {
-    /// The TV's processed picture after tone mapping, picture mode, and motion
-    /// processing (HAL capture point 10, BGRA8888). Runs at the panel refresh,
-    /// 60 frames per second on the reference TV.
+    /// Prefer [`CapturePoint::Source`]. When the source point has no frames
+    /// (a TV menu or app is in front of the input), fall back to
+    /// [`CapturePoint::Output`] and retry the source every 10 seconds.
     #[default]
+    Auto,
+    /// The TV's final picture after its processing (HAL capture point 10,
+    /// BGRA8888), including on-screen overlays, at the panel refresh (60 fps on
+    /// the reference TV). With HDR or Dolby Vision input this is panel drive
+    /// data (backlight boosted, LCD values lowered), so it captures dim.
     Output,
     /// The incoming signal before TV processing (HAL capture point 0, 10-bit
-    /// `YCbCr` in an ARGB2101010 container). HDR10 and Dolby Vision inputs arrive
-    /// as PQ / BT.2020 and are tone-mapped to SDR BT.709 here. Capture takes two
-    /// input frames, so a 60 Hz input yields 30 frames per second.
+    /// `YCbCr` in an ARGB2101010 container). The PQ HAL's HDR type selects the
+    /// decode: SDR as BT.709, HDR10 and Dolby Vision as PQ / BT.2020 tone-mapped
+    /// to SDR. Capture takes two input frames (30 fps for a 60 Hz input).
     Source,
 }
 
 impl fmt::Display for CapturePoint {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(match self {
+            Self::Auto => "auto",
             Self::Output => "output",
             Self::Source => "source",
         })
@@ -125,6 +131,42 @@ impl CaptureOptions {
     }
 }
 
+/// Which pipeline point and decode produced a frame.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FrameOrigin {
+    /// The TV's processed picture.
+    Output,
+    /// The raw input, SDR, decoded as BT.709.
+    SourceSdr,
+    /// The raw input, decoded as PQ / BT.2020 and tone-mapped. `hdr_type` is the
+    /// PQ HAL's `EN_PQ_HDR_TYPE` (1 Dolby Vision, 2 HDR10/HDR10+ on the reference
+    /// TV), or -1 when the PQ HAL couldn't be read and PQ was assumed.
+    SourceHdr {
+        /// Raw `EN_PQ_HDR_TYPE` value.
+        hdr_type: i32,
+    },
+}
+
+impl fmt::Display for FrameOrigin {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Output => formatter.write_str("output point"),
+            Self::SourceSdr => formatter.write_str("source point, SDR"),
+            Self::SourceHdr { hdr_type: 1 } => formatter.write_str("source point, Dolby Vision"),
+            Self::SourceHdr { hdr_type: 2 } => formatter.write_str("source point, HDR10"),
+            Self::SourceHdr { hdr_type: -1 } => {
+                formatter.write_str("source point, PQ assumed (HDR type unavailable)")
+            }
+            Self::SourceHdr { hdr_type } => {
+                write!(
+                    formatter,
+                    "source point, HDR type {hdr_type} (decoded as PQ)"
+                )
+            }
+        }
+    }
+}
+
 /// One packed, top-down RGB8 frame.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RgbFrame {
@@ -134,6 +176,8 @@ pub struct RgbFrame {
     pub height: u32,
     /// `width * height * 3` bytes.
     pub pixels: Vec<u8>,
+    /// Where and how the frame was captured.
+    pub origin: FrameOrigin,
 }
 
 /// Capture errors.

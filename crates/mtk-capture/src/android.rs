@@ -8,13 +8,13 @@
 //!
 //! Safety invariants:
 //!
-//! - `Capture` owns one strong reference to the HAL binder, taken from
+//! - Each `Hal` owns one strong reference to a HAL binder, taken from
 //!   `AServiceManager_checkService` and released exactly once in `Drop`.
 //! - Every input parcel comes from `AIBinder_prepareTransaction` and is either
 //!   consumed by `AIBinder_transact` or deleted on a marshalling error. Every
 //!   reply parcel and `AStatus` is owned by a guard that deletes it.
-//! - The `AIBinder` class descriptor is a `'static` C string, since the class
-//!   keeps the pointer for the life of the process.
+//! - `AIBinder` class descriptors are `'static` C strings, since a class keeps
+//!   the pointer for the life of the process.
 //! - The DMA-BUF mapping is created with the buffer's exact length, is only read
 //!   while `Capture` is alive, and is unmapped before its file descriptor closes.
 //! - The HAL writes the buffer only inside `captureOnce`, which returns before
@@ -24,12 +24,28 @@ use std::ffi::{CStr, c_char, c_int, c_void};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::ptr::NonNull;
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
-use crate::convert::{Hdr10Converter, bgra8888_to_rgb8};
-use crate::{CaptureOptions, CapturePoint, Error, RgbFrame};
+use crate::convert::{Hdr10Converter, bgra8888_to_rgb8, sdr_bt709_to_rgb8};
+use crate::{CaptureOptions, CapturePoint, Error, FrameOrigin, RgbFrame};
 
 const SERVICE: &CStr = c"vendor.mediatek.hardware.capture.ICapture/default";
 const DESCRIPTOR: &CStr = c"vendor.mediatek.hardware.capture.ICapture";
+static CAPTURE_CLASS: OnceLock<usize> = OnceLock::new();
+
+// MediaTek picture-quality HAL, used only to read the input's HDR type.
+const PQ_SERVICE: &CStr = c"vendor.mediatek.hardware.pq.IPq/default";
+const PQ_DESCRIPTOR: &CStr = c"vendor.mediatek.hardware.pq.IPq";
+static PQ_CLASS: OnceLock<usize> = OnceLock::new();
+// getHdrType(int id, out EN_RETURN_VALUE[], out EN_PQ_HDR_TYPE[]).
+const PQ_TX_GET_HDR_TYPE: u32 = 34;
+/// `EN_PQ_HDR_TYPE` observed on the reference TV: 0 SDR, 1 Dolby Vision, 2 HDR10/HDR10+.
+const PQ_HDR_TYPE_SDR: i32 = 0;
+
+/// How often the input's HDR type is re-read in source/auto mode.
+const HDR_TYPE_REFRESH: Duration = Duration::from_secs(1);
+/// How long auto mode stays on the output point after the source point failed.
+const SOURCE_RETRY: Duration = Duration::from_secs(10);
 const DMA_HEAP: &CStr = c"/dev/dma_heap/mtk_dip_capture_uncached";
 
 // ICapture transaction codes (declaration order from the HAL's NDK stubs).
@@ -128,13 +144,13 @@ extern "C" fn on_transact(
     -74
 }
 
-/// Class pointer stored as an address because raw pointers are not `Sync`.
-fn capture_class() -> *const AIBinderClass {
-    static CLASS: OnceLock<usize> = OnceLock::new();
-    let address = *CLASS.get_or_init(|| {
-        // SAFETY: DESCRIPTOR is 'static and the callbacks are valid for the process.
+/// One client class per interface descriptor, created once. The pointer is
+/// stored as an address because raw pointers are not `Sync`.
+fn binder_class(slot: &'static OnceLock<usize>, descriptor: &'static CStr) -> *const AIBinderClass {
+    let address = *slot.get_or_init(|| {
+        // SAFETY: the descriptor is 'static and the callbacks are valid for the process.
         let class = unsafe {
-            AIBinder_Class_define(DESCRIPTOR.as_ptr(), on_create, on_destroy, on_transact)
+            AIBinder_Class_define(descriptor.as_ptr(), on_create, on_destroy, on_transact)
         };
         class as usize
     });
@@ -267,6 +283,119 @@ fn read_status(reply: &Reply, call: &'static str) -> Result<(), Error> {
     }
 }
 
+/// A strong reference to one HAL service, associated with its client class.
+/// The reference is released exactly once, in `Drop`.
+struct Hal {
+    binder: NonNull<AIBinder>,
+}
+
+impl Hal {
+    fn connect(
+        service: &'static CStr,
+        descriptor: &'static CStr,
+        class: &'static OnceLock<usize>,
+    ) -> Result<Self, Error> {
+        let check_service = check_service()?;
+        // SAFETY: `service` is a valid C string; a non-null result is a strong reference.
+        let binder = NonNull::new(unsafe { check_service(service.as_ptr()) }).ok_or_else(|| {
+            Error::Unavailable(format!("{} is not registered", service.to_string_lossy()))
+        })?;
+        // From here on, `Drop` releases the reference, including on the error path.
+        let hal = Self { binder };
+        // SAFETY: binder is live and the class pointer is valid for the process.
+        if !unsafe { AIBinder_associateClass(hal.binder.as_ptr(), binder_class(class, descriptor)) }
+        {
+            return Err(Error::Unavailable(format!(
+                "{} has an unexpected interface descriptor",
+                service.to_string_lossy()
+            )));
+        }
+        Ok(hal)
+    }
+
+    fn transact(
+        &self,
+        call: &'static str,
+        code: u32,
+        write: impl FnOnce(&mut Writer) -> WriteResult,
+    ) -> Result<Reply, Error> {
+        let mut input: *mut AParcel = std::ptr::null_mut();
+        // SAFETY: binder is live; `input` receives an owned parcel on success.
+        let status = unsafe { AIBinder_prepareTransaction(self.binder.as_ptr(), &raw mut input) };
+        if status != STATUS_OK || input.is_null() {
+            return Err(Error::Binder {
+                call,
+                detail: format!("prepareTransaction failed ({status})"),
+            });
+        }
+        if let Err(status) = write(&mut Writer(input)) {
+            // SAFETY: the parcel was not consumed by a transaction.
+            unsafe { AParcel_delete(input) };
+            return Err(Error::Binder {
+                call,
+                detail: format!("marshalling failed ({status})"),
+            });
+        }
+        let mut output: *mut AParcel = std::ptr::null_mut();
+        // SAFETY: AIBinder_transact consumes `input` whatever the outcome.
+        let status = unsafe {
+            AIBinder_transact(
+                self.binder.as_ptr(),
+                code,
+                &raw mut input,
+                &raw mut output,
+                0,
+            )
+        };
+        let reply = NonNull::new(output).map(Reply);
+        if status != STATUS_OK {
+            return Err(Error::Binder {
+                call,
+                detail: format!("transact failed ({status})"),
+            });
+        }
+        let reply = reply.ok_or_else(|| Error::Binder {
+            call,
+            detail: "empty reply".to_owned(),
+        })?;
+        read_status(&reply, call)?;
+        Ok(reply)
+    }
+
+    /// Reads the input's HDR type from the PQ HAL (`getHdrType(0)`). The reply
+    /// holds a return-code array and a type array; the highest type is used
+    /// (unused slots report 0).
+    fn hdr_type(&self) -> Result<i32, Error> {
+        const CALL: &str = "getHdrType";
+        // Arguments: id, then the expected lengths of the two `out` arrays.
+        let reply = self.transact(CALL, PQ_TX_GET_HDR_TYPE, |w| {
+            w.i32(0)?;
+            w.i32(1)?;
+            w.i32(1)
+        })?;
+        let read_array = |reply: &Reply| -> Result<Vec<i32>, Error> {
+            let len = reply.i32(CALL)?;
+            let len = usize::try_from(len).unwrap_or(0).min(16);
+            (0..len).map(|_| reply.i32(CALL)).collect()
+        };
+        let codes = read_array(&reply)?;
+        if let Some(&code) = codes.iter().find(|&&code| code != 0) {
+            return Err(Error::Hal { call: CALL, code });
+        }
+        Ok(read_array(&reply)?
+            .into_iter()
+            .max()
+            .unwrap_or(PQ_HDR_TYPE_SDR))
+    }
+}
+
+impl Drop for Hal {
+    fn drop(&mut self) {
+        // SAFETY: releases the strong reference taken in `connect`, exactly once.
+        unsafe { AIBinder_decStrong(self.binder.as_ptr()) };
+    }
+}
+
 /// A mapped DMA-BUF from the DIP capture heap.
 struct DmaBuffer {
     map: NonNull<u8>,
@@ -351,12 +480,19 @@ impl Drop for DmaBuffer {
 ///
 /// Deliberately neither `Send` nor `Sync`, like the KMS reader.
 pub struct Capture {
-    binder: NonNull<AIBinder>,
+    hal: Hal,
+    /// PQ HAL for the input's HDR type; `None` when it isn't reachable, in which
+    /// case the source point is decoded as PQ.
+    pq: Option<Hal>,
     session_id: i32,
     options: CaptureOptions,
     buffer: DmaBuffer,
     staging: Vec<u8>,
-    hdr10: Option<Hdr10Converter>,
+    hdr10: Hdr10Converter,
+    /// Last HDR type read from the PQ HAL and when it was read.
+    hdr_type: Option<(i32, Instant)>,
+    /// Auto mode: use the output point until this time after a source failure.
+    source_retry_at: Option<Instant>,
 }
 
 impl std::fmt::Debug for Capture {
@@ -378,128 +514,138 @@ impl Capture {
     /// refused session, or a failed buffer allocation.
     pub fn open(options: CaptureOptions) -> Result<Self, Error> {
         options.validate()?;
-        let check_service = check_service()?;
-        // SAFETY: SERVICE is a valid C string; a non-null result is a strong reference.
-        let binder = NonNull::new(unsafe { check_service(SERVICE.as_ptr()) }).ok_or_else(|| {
-            Error::Unavailable(format!("{} is not registered", SERVICE.to_string_lossy()))
-        })?;
-        // SAFETY: binder is live and the class pointer is valid for the process.
-        if !unsafe { AIBinder_associateClass(binder.as_ptr(), capture_class()) } {
-            // SAFETY: release the reference taken above.
-            unsafe { AIBinder_decStrong(binder.as_ptr()) };
-            return Err(Error::Unavailable(
-                "capture service has an unexpected interface descriptor".to_owned(),
-            ));
-        }
+        let hal = Hal::connect(SERVICE, DESCRIPTOR, &CAPTURE_CLASS)?;
+        let pq = match options.point {
+            CapturePoint::Output => None,
+            CapturePoint::Source | CapturePoint::Auto => {
+                Hal::connect(PQ_SERVICE, PQ_DESCRIPTOR, &PQ_CLASS).ok()
+            }
+        };
 
         let pixels = usize::try_from(u64::from(options.width) * u64::from(options.height))
             .map_err(|_| Error::InvalidOptions("frame too large".to_owned()))?;
         let page = 4096;
         let len = (pixels * 4).div_ceil(page) * page;
-        let buffer = match DmaBuffer::allocate(len) {
-            Ok(buffer) => buffer,
-            Err(error) => {
-                // SAFETY: release the reference taken above.
-                unsafe { AIBinder_decStrong(binder.as_ptr()) };
-                return Err(error);
-            }
-        };
+        let buffer = DmaBuffer::allocate(len)?;
 
         let mut capture = Self {
-            binder,
+            hal,
+            pq,
             session_id: -1,
-            hdr10: (options.point == CapturePoint::Source).then(Hdr10Converter::new),
             options,
             buffer,
             staging: Vec::with_capacity(len),
+            hdr10: Hdr10Converter::new(),
+            hdr_type: None,
+            source_retry_at: None,
         };
         capture.session_id = capture.open_session()?;
         Ok(capture)
     }
 
     /// Captures and converts one frame. Blocks until the DIP has written it,
-    /// which is paced by the pipeline (about 16 ms at the output point).
+    /// which is paced by the pipeline: about 16 ms at the output point and two
+    /// input frames at the source point.
+    ///
+    /// In auto mode the source point is preferred. When it fails (for example
+    /// because a TV menu or app is in front of the input), the output point is
+    /// used for a while before the source is tried again.
     ///
     /// # Errors
     ///
     /// Returns an error when the HAL rejects the configuration or the capture.
     pub fn capture(&mut self) -> Result<RgbFrame, Error> {
-        // captureOnce only succeeds once per setCaptureInfo, so re-arm every frame.
-        self.set_capture_info()?;
-        self.call_with_id("captureOnce", TX_CAPTURE_ONCE)?;
+        match self.options.point {
+            CapturePoint::Output => self.capture_output(),
+            CapturePoint::Source => self.capture_source(),
+            CapturePoint::Auto => {
+                let now = Instant::now();
+                if self.source_retry_at.is_some_and(|retry| now < retry) {
+                    return self.capture_output();
+                }
+                match self.capture_source() {
+                    Ok(frame) => {
+                        self.source_retry_at = None;
+                        Ok(frame)
+                    }
+                    Err(Error::Hal { .. }) => {
+                        self.source_retry_at = Some(now + SOURCE_RETRY);
+                        self.capture_output()
+                    }
+                    Err(error) => Err(error),
+                }
+            }
+        }
+    }
 
+    fn capture_output(&mut self) -> Result<RgbFrame, Error> {
+        let pixel_count = self.grab(HAL_CAPTURE_POINT_OUTPUT, FORMAT_BGRA8888)?;
+        let mut pixels = Vec::new();
+        bgra8888_to_rgb8(&self.staging, pixel_count, &mut pixels);
+        Ok(self.frame(pixels, FrameOrigin::Output))
+    }
+
+    fn capture_source(&mut self) -> Result<RgbFrame, Error> {
+        let hdr_type = self.current_hdr_type();
+        let pixel_count = self.grab(HAL_CAPTURE_POINT_SOURCE, FORMAT_ARGB2101010)?;
+        let mut pixels = Vec::new();
+        if hdr_type == PQ_HDR_TYPE_SDR {
+            sdr_bt709_to_rgb8(&self.staging, pixel_count, &mut pixels);
+            Ok(self.frame(pixels, FrameOrigin::SourceSdr))
+        } else {
+            self.hdr10.convert(&self.staging, pixel_count, &mut pixels);
+            Ok(self.frame(pixels, FrameOrigin::SourceHdr { hdr_type }))
+        }
+    }
+
+    /// The input's HDR type, re-read from the PQ HAL at most once a second.
+    /// Without the PQ HAL, or when it fails, the input is treated as PQ (HDR).
+    fn current_hdr_type(&mut self) -> i32 {
+        const ASSUME_PQ: i32 = -1;
+        let Some(pq) = &self.pq else {
+            return ASSUME_PQ;
+        };
+        let now = Instant::now();
+        if let Some((hdr_type, read_at)) = self.hdr_type {
+            if now.duration_since(read_at) < HDR_TYPE_REFRESH {
+                return hdr_type;
+            }
+        }
+        let hdr_type = pq.hdr_type().unwrap_or(ASSUME_PQ);
+        self.hdr_type = Some((hdr_type, now));
+        hdr_type
+    }
+
+    /// Arms one capture at `point`, waits for it, and copies the frame into
+    /// `staging` in one bulk read from uncached memory. Returns the pixel count.
+    fn grab(&mut self, point: i32, format: i32) -> Result<usize, Error> {
+        // captureOnce only succeeds once per setCaptureInfo, so re-arm every frame.
+        self.set_capture_info(point, format)?;
+        self.call_with_id("captureOnce", TX_CAPTURE_ONCE)?;
         let pixel_count =
             usize::try_from(u64::from(self.options.width) * u64::from(self.options.height))
                 .unwrap_or(0);
-        // One bulk copy out of uncached memory, then convert from cached memory.
         self.staging.clear();
         self.staging
             .extend_from_slice(&self.buffer.bytes()[..pixel_count * 4]);
-        let mut pixels = Vec::new();
-        match &self.hdr10 {
-            Some(converter) => converter.convert(&self.staging, pixel_count, &mut pixels),
-            None => bgra8888_to_rgb8(&self.staging, pixel_count, &mut pixels),
-        }
-        Ok(RgbFrame {
+        Ok(pixel_count)
+    }
+
+    fn frame(&self, pixels: Vec<u8>, origin: FrameOrigin) -> RgbFrame {
+        RgbFrame {
             width: self.options.width,
             height: self.options.height,
             pixels,
-        })
-    }
-
-    fn transact(
-        &self,
-        call: &'static str,
-        code: u32,
-        write: impl FnOnce(&mut Writer) -> WriteResult,
-    ) -> Result<Reply, Error> {
-        let mut input: *mut AParcel = std::ptr::null_mut();
-        // SAFETY: binder is live; `input` receives an owned parcel on success.
-        let status = unsafe { AIBinder_prepareTransaction(self.binder.as_ptr(), &raw mut input) };
-        if status != STATUS_OK || input.is_null() {
-            return Err(Error::Binder {
-                call,
-                detail: format!("prepareTransaction failed ({status})"),
-            });
+            origin,
         }
-        if let Err(status) = write(&mut Writer(input)) {
-            // SAFETY: the parcel was not consumed by a transaction.
-            unsafe { AParcel_delete(input) };
-            return Err(Error::Binder {
-                call,
-                detail: format!("marshalling failed ({status})"),
-            });
-        }
-        let mut output: *mut AParcel = std::ptr::null_mut();
-        // SAFETY: AIBinder_transact consumes `input` whatever the outcome.
-        let status = unsafe {
-            AIBinder_transact(
-                self.binder.as_ptr(),
-                code,
-                &raw mut input,
-                &raw mut output,
-                0,
-            )
-        };
-        let reply = NonNull::new(output).map(Reply);
-        if status != STATUS_OK {
-            return Err(Error::Binder {
-                call,
-                detail: format!("transact failed ({status})"),
-            });
-        }
-        let reply = reply.ok_or_else(|| Error::Binder {
-            call,
-            detail: "empty reply".to_owned(),
-        })?;
-        read_status(&reply, call)?;
-        Ok(reply)
     }
 
     /// Sends a call that takes only the capture id and returns `CaptureReturn`.
     fn call_with_id(&self, call: &'static str, code: u32) -> Result<(), Error> {
         let session_id = self.session_id;
-        let reply = self.transact(call, code, |writer| writer.i32(session_id))?;
+        let reply = self
+            .hal
+            .transact(call, code, |writer| writer.i32(session_id))?;
         match reply.i32(call)? {
             0 => Ok(()),
             code => Err(Error::Hal { call, code }),
@@ -508,7 +654,7 @@ impl Capture {
 
     fn open_session(&self) -> Result<i32, Error> {
         const CALL: &str = "open";
-        let reply = self.transact(CALL, TX_OPEN, |_| Ok(()))?;
+        let reply = self.hal.transact(CALL, TX_OPEN, |_| Ok(()))?;
         // Non-null marker, parcelable size, then CaptureOpenReturn {captureId, ret}.
         let _non_null = reply.i32(CALL)?;
         let _size = reply.i32(CALL)?;
@@ -519,20 +665,16 @@ impl Capture {
         }
     }
 
-    fn set_capture_info(&self) -> Result<(), Error> {
+    fn set_capture_info(&self, capture_point: i32, format: i32) -> Result<(), Error> {
         const CALL: &str = "setCaptureInfo";
         let options = &self.options;
         let (source_width, source_height) = options.source_size;
         let as_i32 = |value: u32| i32::try_from(value).unwrap_or(i32::MAX);
-        let (capture_point, format) = match options.point {
-            CapturePoint::Output => (HAL_CAPTURE_POINT_OUTPUT, FORMAT_BGRA8888),
-            CapturePoint::Source => (HAL_CAPTURE_POINT_SOURCE, FORMAT_ARGB2101010),
-        };
         let fd = self.buffer.fd.as_raw_fd();
         let session_id = self.session_id;
 
         // CaptureInfo in wire order. Unknown fields are sent as 0, like TCL's client.
-        let reply = self.transact(CALL, TX_SET_CAPTURE_INFO, |w| {
+        let reply = self.hal.transact(CALL, TX_SET_CAPTURE_INFO, |w| {
             w.i32(session_id)?;
             w.parcelable(|w| {
                 w.i32(capture_point)?;
@@ -610,7 +752,6 @@ impl Drop for Capture {
             // Best effort: the HAL also cleans up when the client process exits.
             let _ = self.call_with_id("close", TX_CLOSE);
         }
-        // SAFETY: releases the strong reference taken in `open`, exactly once.
-        unsafe { AIBinder_decStrong(self.binder.as_ptr()) };
+        // `hal` and `pq` release their binder references in their own Drop.
     }
 }
