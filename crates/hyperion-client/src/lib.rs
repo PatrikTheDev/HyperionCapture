@@ -3,7 +3,8 @@
 //! [`FlatbufferClient`] is intended for continuous raw RGB video. With the
 //! default `json-image` feature, `HyperionClient` also sends independent JPEG
 //! images through the HTTP JSON API, which Hyperion limits to 25 updates per
-//! second. Disable default features to build only the `FlatBuffers` transport.
+//! second. The HTTP client works with both Hyperion.NG and `HyperHDR`. Disable
+//! default features to build only the `FlatBuffers` transport.
 
 mod flatbuffer;
 #[cfg(feature = "json-image")]

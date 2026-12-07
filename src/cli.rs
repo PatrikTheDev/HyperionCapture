@@ -149,7 +149,7 @@ impl From<MediatekCapturePoint> for mtk_capture::CapturePoint {
 pub enum HyperionTransport {
     /// Persistent raw RGB streaming over Hyperion's flat-buffer TCP protocol.
     Flatbuffers,
-    /// Independent JPEG images over Hyperion's HTTP JSON API.
+    /// Independent JPEG images over the HTTP JSON API of Hyperion.NG or `HyperHDR`.
     #[cfg(feature = "json-image")]
     JsonImage,
 }
