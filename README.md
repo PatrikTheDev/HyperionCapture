@@ -1,17 +1,25 @@
 # Hyperion Capture
 
-Hyperion Capture is a Linux screen-capture server that publishes the desktop as
-an image input to [Hyperion](https://github.com/hyperion-project/hyperion.ng).
-The capture boundary is designed around direct DRM/KMS access, the
-compositor-independent mechanism used by Sunshine. That makes the eventual
-backend suitable for Gamescope and avoids coupling the server to X11, GNOME,
-KDE, or a particular Wayland compositor.
+Hyperion Capture is a screen-capture server that publishes what is on screen as
+an image input to [Hyperion](https://github.com/hyperion-project/hyperion.ng)
+or HyperHDR. It has two production backends:
+
+- **Linux DRM/KMS**: captures the desktop through direct DRM/KMS access, the
+  compositor-independent mechanism used by Sunshine. That makes it suitable for
+  Gamescope and avoids coupling the server to X11, GNOME, KDE, or a particular
+  Wayland compositor.
+- **MediaTek Android TV**: runs on the TV itself and captures the real picture,
+  including HDMI inputs and app video, through the SoC's capture hardware. See
+  [MediaTek Android TV capture](#mediatek-android-tv-capture).
 
 ## Workspace
 
 - `hyperion-capture`: the executable, capture backends, pacing, and lifecycle.
 - `crates/hyperion-client`: reusable typed clients for Hyperion's FlatBuffers
-  stream and HTTP JSON image APIs.
+  stream and, behind the default `json-image` feature, the HTTP JSON image API.
+- `crates/kms-egl`: the isolated unsafe EGL/GBM boundary for KMS capture.
+- `crates/mtk-capture`: the isolated unsafe binder/DMA-BUF boundary for the
+  MediaTek TV capture HAL, plus portable pixel conversion.
 
 The default transport keeps a TCP connection to Hyperion's FlatBuffers server
 on port 19400 and sends packed RGB frames without JPEG or Base64 conversion.
@@ -50,8 +58,8 @@ Configuration is available through flags and environment variables. The
 deployment-oriented variables are `HYPERION_URL`, `HYPERION_TOKEN`,
 `HYPERION_TRANSPORT`, `HYPERION_FLATBUFFER_PORT`, `HYPERION_PRIORITY`,
 `HYPERION_FPS`, `HYPERION_JPEG_QUALITY`, `HYPERION_CAPTURE`,
-`HYPERION_DRM_DEVICE`, `HYPERION_DRM_CONNECTOR`, and
-`HYPERION_OUTPUT_HEIGHT`. The host from `HYPERION_URL` is also used for
+`HYPERION_DRM_DEVICE`, `HYPERION_DRM_CONNECTOR`, `HYPERION_MTK_CAPTURE_POINT`,
+and `HYPERION_OUTPUT_HEIGHT`. The host from `HYPERION_URL` is also used for
 FlatBuffers.
 
 To use the retained HTTP image transport:
@@ -156,6 +164,86 @@ logical framebuffer orientation. KMS panel rotation is deliberately not
 reapplied, while unusual primary-plane source crops remain future shader-UV
 work. Hardware cursor and overlay planes are not included, which is appropriate
 for ambient lighting but should be revisited for general-purpose screenshots.
+
+## MediaTek Android TV capture
+
+On Android TVs built on MediaTek SoCs, video (HDMI inputs, the tuner, and
+hardware-decoded app video) sits on a hardware plane that the display engine
+blends with the UI after Android's compositor. Android screen capture
+(`screencap`, scrcpy, MediaProjection) therefore returns black wherever video is.
+The `mediatek` backend uses the same path the TV's own features use instead: the
+vendor HAL `vendor.mediatek.hardware.capture.ICapture`, which makes the SoC's DIP
+engine crop and downscale a point of the display pipeline into a DMA-BUF.
+
+It was developed on a TCL 55C7L (MT5896, Android TV 14) and needs no root. The
+HAL is reachable from the `shell` SELinux domain, so the agent runs as a native
+binary started over adb. The reverse-engineered protocol, permissions, and
+measurements are in [`docs/mediatek-tv`](docs/mediatek-tv/findings.md).
+
+### Build and run
+
+You need rustup's `armv7-linux-androideabi` target (the TV's userspace is
+32-bit) and the Android NDK. The FlatBuffers-only build leaves out the HTTP/JPEG
+transport and its TLS stack.
+
+```sh
+rustup target add armv7-linux-androideabi --toolchain stable
+just android-deploy                       # build and push to /data/local/tmp
+just android-run --hyperion-url http://hyperhdr.local:8090/ --fps 60
+```
+
+Set `ADB_SERIAL` when more than one device is connected, and `ANDROID_NDK_HOME`
+when the NDK is not in the default SDK location. On Android the capture source
+defaults to `mediatek`, so `--capture` can be omitted.
+
+| Option | Values | Notes |
+| --- | --- | --- |
+| `--mtk-capture-point` / `HYPERION_MTK_CAPTURE_POINT` | `auto` (default), `source`, `output` | See below. |
+| `--output-height` / `HYPERION_OUTPUT_HEIGHT` | default 180 | Width follows 16:9, rounded to a multiple of 16. |
+| `--fps` / `HYPERION_FPS` | up to 60 | Capture blocks until the next frame, so 60 is the ceiling at `output`, 30 at `source`. |
+
+- **`source`** is the incoming signal before TV processing, as 10-bit YCbCr.
+  The backend reads the input's HDR type from MediaTek's picture-quality HAL
+  once a second. SDR is decoded as BT.709. HDR10, HDR10+ and Dolby Vision
+  arrive as PQ/BT.2020 and are tone-mapped to SDR BT.709 with the same curve
+  as the KMS shader (203-nit reference white, ACES fitted). It delivers every
+  other input frame (30 fps for a 60 Hz input), and only while the input is on
+  screen.
+- **`output`** is the TV's final picture, including its on-screen overlays, at
+  60 fps. With HDR or Dolby Vision input it is panel drive data (backlight
+  boosted, LCD values lowered), so it captures dim and grey.
+- **`auto`** uses `source` and falls back to `output` while the input isn't on
+  screen (TV menus, the TV's own apps), retrying the source every 10 seconds.
+  The agent logs which one it uses.
+
+The DIP scales in hardware, but the result is read from uncached memory, so
+keep frames small. 160x90 costs 0.3 ms per frame and 640x360 about 4 ms; above
+that, reads limit the frame rate. At 60 fps and 160x90 the agent and the HAL
+each use about 3% of one core. Protected content over HDMI (HDCP, including
+Dolby Vision from an Apple TV) captures normally. DRM apps running on the TV
+itself have not been tested and may come back black.
+
+Started by hand like this, the process lives as long as the adb shell that
+started it. For a permanent setup that survives reboots, use the Android TV app
+in [`packaging/android-tv`](packaging/android-tv/README.md). It bundles the
+agent, starts it at boot through the TV's own adb, and restarts it when needed. Each HAL failure closes the session and the next
+tick reopens it, so a restarted HAL service or a temporarily refused source
+doesn't end the agent.
+
+### Network
+
+The TV must be able to open TCP 19400 to the Hyperion/HyperHDR host. TVs are
+often on an isolated IoT network, so allow exactly that connection in the
+firewall. Hyperion's FlatBuffers protocol has no authentication, so don't
+expose the port more widely.
+
+### Reference client
+
+[`tools/mediatek-tv`](tools/mediatek-tv) holds `capgrab`, the C++ client used to
+reverse-engineer the HAL. It exposes every `CaptureInfo` field on the command
+line and includes a benchmark, which makes it the quickest way to try other
+capture points, formats, or SoCs. Build it with `tools/mediatek-tv/build-capgrab.sh`;
+`raw2png.py` decodes its raw dumps (including HDR10) on the host.
 
 ## Distribution
 
@@ -280,8 +368,10 @@ it through `HYPERION_TOKEN`.
 ## Quality gates
 
 `just check` verifies formatting, runs Clippy with warnings denied, and executes
-all workspace tests (the Docker-backed test remains explicitly ignored). CI
-runs the same checks on every push and pull request.
+all workspace tests (the Docker-backed test remains explicitly ignored).
+`just android-check` lints the Android build, including the MediaTek backend's
+unsafe module, which host builds don't compile. CI runs both on every push and
+pull request.
 
 ## License
 

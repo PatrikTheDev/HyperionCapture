@@ -481,6 +481,7 @@ dependencies = [
  "drm-fourcc",
  "hyperion-client",
  "kms-egl",
+ "mtk-capture",
  "thiserror",
  "tokio",
  "tracing",
@@ -728,6 +729,14 @@ checksum = "ac9557c559cd6fc9867e122e20d2cbefc9ca29d80d027a8e39310920ed2f0a97"
 dependencies = [
  "num-traits",
  "pxfm",
+]
+
+[[package]]
+name = "mtk-capture"
+version = "0.0.7"
+dependencies = [
+ "libc",
+ "thiserror",
 ]
 
 [[package]]

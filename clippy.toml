@@ -1,0 +1,2 @@
+# Proper nouns used in docs; ".." keeps clippy's defaults.
+doc-valid-idents = ["MediaTek", "SoC", "SoCs", "SELinux", ".."]
