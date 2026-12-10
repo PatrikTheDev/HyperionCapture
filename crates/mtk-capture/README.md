@@ -12,8 +12,9 @@ output size and format, and the destination DMA-BUF), then `captureOnce`, copies
 the frame out of the uncached buffer in one go, and converts it to RGB8:
 
 - `output` point: BGRA8888 → RGB8.
-- `source` point: 10-bit PQ/BT.2020 YCbCr → SDR BT.709 RGB8, using lookup tables
-  and the same tone curve as `kms-egl`.
+- `source` point: the input's own 10-bit encoding, `YCbCr` or RGB as reported by
+  the PQ HAL. SDR is decoded as BT.709; PQ/BT.2020 is tone-mapped to SDR BT.709
+  RGB8 using lookup tables and the same tone curve as `kms-egl`.
 
 Safety invariants (detailed in `src/android.rs`):
 

@@ -77,6 +77,18 @@ pub struct Cli {
     )]
     pub mtk_capture_point: MediatekCapturePoint,
 
+    /// HDR level, in nits, shown as full SDR white when tone-mapping HDR10, HLG
+    /// or Dolby Vision. Lower values brighten everything; content brighter than
+    /// this rolls off and clips at 1000 nits. The default is BT.2408's HDR
+    /// reference white.
+    #[arg(
+        long,
+        env = "HYPERION_HDR_WHITE_NITS",
+        default_value_t = mtk_capture::convert::DEFAULT_HDR_WHITE_NITS,
+        value_parser = clap::value_parser!(u32).range(50..=1000)
+    )]
+    pub hdr_white_nits: u32,
+
     /// DRM card to capture, such as /dev/dri/card0.
     #[arg(long, env = "HYPERION_DRM_DEVICE", default_value = "/dev/dri/card0")]
     pub drm_device: String,

@@ -153,8 +153,11 @@ HDR changes are followed without restarting capture. Single-plane XRGB/ARGB and
 XBGR/ABGR scanout in 8-bit and 10-bit variants is supported. PQ and HLG BT.2020
 are decoded in the scaling shader, converted to BT.709, and tone-mapped into the
 SDR RGB8 values consumed by Hyperion. This is HDR-aware ambient-light capture;
-Hyperion is not sent an HDR signal. The tone mapper uses a 203-nit SDR reference
-white and an ACES fitted curve.
+Hyperion is not sent an HDR signal. The tone mapper shows `--hdr-white-nits`
+(`HYPERION_HDR_WHITE_NITS`, default 203, BT.2408's reference white) as SDR
+white. Everything below 75% of that level passes through unchanged, so shadows
+keep their brightness; brighter content rolls off smoothly and clips at 1000
+nits. Lower the white level if HDR looks darker than SDR on your display.
 
 Unknown HDR EOTFs and non-RGB or multi-plane DMA-BUF formats fail explicitly.
 Multi-plane YUV requires `GL_TEXTURE_EXTERNAL_OES` plus KMS color range/matrix
@@ -201,12 +204,14 @@ defaults to `mediatek`, so `--capture` can be omitted.
 | `--mtk-capture-point` / `HYPERION_MTK_CAPTURE_POINT` | `auto` (default), `source`, `output` | See below. |
 | `--output-height` / `HYPERION_OUTPUT_HEIGHT` | default 180 | Width follows 16:9, rounded to a multiple of 16. |
 | `--fps` / `HYPERION_FPS` | up to 60 | Capture blocks until the next frame, so 60 is the ceiling at `output`, 30 at `source`. |
+| `--hdr-white-nits` / `HYPERION_HDR_WHITE_NITS` | 50–1000, default 203 | HDR level shown as SDR white. Lower is brighter. |
 
-- **`source`** is the incoming signal before TV processing, as 10-bit YCbCr.
-  The backend reads the input's HDR type from MediaTek's picture-quality HAL
+- **`source`** is the incoming signal before TV processing, as 10-bit YCbCr or
+  RGB, whichever the HDMI source sends (an Xbox sends RGB in SDR). The backend
+  reads the input's HDR type and encoding from MediaTek's picture-quality HAL
   once a second. SDR is decoded as BT.709. HDR10, HDR10+ and Dolby Vision
   arrive as PQ/BT.2020 and are tone-mapped to SDR BT.709 with the same curve
-  as the KMS shader (203-nit reference white, ACES fitted). It delivers every
+  as the KMS shader (see `--hdr-white-nits`). It delivers every
   other input frame (30 fps for a 60 Hz input), and only while the input is on
   screen.
 - **`output`** is the TV's final picture, including its on-screen overlays, at

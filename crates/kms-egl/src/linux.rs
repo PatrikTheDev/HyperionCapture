@@ -239,6 +239,7 @@ precision highp float;
 uniform sampler2D u_source;
 uniform vec2 u_sample_offset;
 uniform float u_transfer;
+uniform float u_white_nits;
 varying vec2 v_tex_coord;
 
 vec3 srgb_to_linear(vec3 value) {
@@ -282,13 +283,18 @@ vec3 bt2020_to_bt709(vec3 value) {
     ) * value;
 }
 
-vec3 aces_fitted(vec3 value) {
-    const float a = 2.51;
-    const float b = 0.03;
-    const float c = 2.43;
-    const float d = 0.59;
-    const float e = 0.14;
-    return clamp((value * (a * value + b)) / (value * (c * value + d) + e), 0.0, 1.0);
+// Identity below the knee, then an extended Reinhard roll-off of the part
+// above it, with slope 1 at the knee, reaching 1.0 at `peak`. Matches
+// `shoulder` in mtk-capture's convert.rs.
+vec3 shoulder(vec3 value, float peak) {
+    const float knee = 0.75;
+    const float headroom = 1.0 - knee;
+    value = max(value, vec3(0.0));
+    vec3 excess = max(value - knee, vec3(0.0)) / headroom;
+    float peak_excess = max((peak - knee) / headroom, 1.0);
+    vec3 compressed = excess * (1.0 + excess / (peak_excess * peak_excess)) / (1.0 + excess);
+    vec3 high = min(knee + headroom * compressed, vec3(1.0));
+    return mix(value, high, step(vec3(knee), value));
 }
 
 vec3 decode(vec3 value) {
@@ -296,9 +302,10 @@ vec3 decode(vec3 value) {
         return srgb_to_linear(value);
     }
     if (u_transfer < 1.5) {
-        return bt2020_to_bt709(pq_to_nits(value) / 203.0);
+        return bt2020_to_bt709(pq_to_nits(value) / u_white_nits);
     }
-    return bt2020_to_bt709(hlg_to_linear(value) * (1000.0 / 203.0));
+    // HLG's nominal peak is taken as 1000 nits, without the system gamma.
+    return bt2020_to_bt709(hlg_to_linear(value) * (1000.0 / u_white_nits));
 }
 
 void main() {
@@ -309,7 +316,7 @@ void main() {
     linear += decode(texture2D(u_source, v_tex_coord + vec2( offset.x,  offset.y)).rgb);
     linear *= 0.25;
     if (u_transfer >= 0.5) {
-        linear = aces_fitted(max(linear, vec3(0.0)));
+        linear = shoulder(linear, 1000.0 / u_white_nits);
     }
     gl_FragColor = vec4(linear_to_srgb(linear), 1.0);
 }
@@ -353,6 +360,12 @@ pub enum TransferFunction {
     Hlg,
 }
 
+/// The HDR white level as a shader value, clamped to 50..=1000 nits.
+#[allow(clippy::cast_precision_loss)] // At most 1000, exact in f32.
+fn white_nits(nits: u32) -> f32 {
+    nits.clamp(50, 1000) as f32
+}
+
 impl TransferFunction {
     const fn shader_value(self) -> f32 {
         match self {
@@ -370,6 +383,9 @@ pub struct ReadbackOptions {
     pub max_height: u32,
     /// Transfer function advertised by the active KMS connector.
     pub transfer_function: TransferFunction,
+    /// HDR level, in nits, shown as SDR white when tone-mapping PQ or HLG.
+    /// Clamped to 50..=1000.
+    pub hdr_white_nits: u32,
 }
 
 /// Packed RGB8 pixels produced by the GPU conversion pass.
@@ -410,6 +426,7 @@ pub struct Reader {
     source_uniform: c_int,
     sample_offset_uniform: c_int,
     transfer_uniform: c_int,
+    white_nits_uniform: c_int,
     output: Option<OutputTarget>,
     _thread_affine: PhantomData<Rc<()>>,
 }
@@ -503,7 +520,12 @@ impl Reader {
             let source_uniform = glGetUniformLocation(program, c"u_source".as_ptr());
             let sample_offset_uniform = glGetUniformLocation(program, c"u_sample_offset".as_ptr());
             let transfer_uniform = glGetUniformLocation(program, c"u_transfer".as_ptr());
-            if source_uniform < 0 || sample_offset_uniform < 0 || transfer_uniform < 0 {
+            let white_nits_uniform = glGetUniformLocation(program, c"u_white_nits".as_ptr());
+            if source_uniform < 0
+                || sample_offset_uniform < 0
+                || transfer_uniform < 0
+                || white_nits_uniform < 0
+            {
                 glDeleteProgram(program);
                 eglMakeCurrent(display, ptr::null_mut(), ptr::null_mut(), ptr::null_mut());
                 eglDestroyContext(display, context);
@@ -531,6 +553,7 @@ impl Reader {
                 source_uniform,
                 sample_offset_uniform,
                 transfer_uniform,
+                white_nits_uniform,
                 output: None,
                 _thread_affine: PhantomData,
             })
@@ -621,6 +644,7 @@ impl Reader {
         let source_uniform = self.source_uniform;
         let sample_offset_uniform = self.sample_offset_uniform;
         let transfer_uniform = self.transfer_uniform;
+        let white_nits_uniform = self.white_nits_uniform;
         let output = self
             .output
             .as_mut()
@@ -650,6 +674,7 @@ impl Reader {
                 sample_offset(frame.height, output_height),
             );
             glUniform1f(transfer_uniform, options.transfer_function.shader_value());
+            glUniform1f(white_nits_uniform, white_nits(options.hdr_white_nits));
             glEnableVertexAttribArray(POSITION_ATTRIBUTE);
             glEnableVertexAttribArray(TEX_COORD_ATTRIBUTE);
             glVertexAttribPointer(

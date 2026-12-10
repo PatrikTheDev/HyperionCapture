@@ -209,6 +209,58 @@ HLG is untested. `getSignalFormatData` (transaction 55) didn't change between
 these modes. TCL's own `tcl_tv_display.getTvVideoInfo` returns a struct with
 `hdr_type`, but all zeros for every device ID tried.
 
+### Detecting RGB input
+
+Capture point 0 keeps the input's own encoding. An HDMI source may send RGB
+instead of `YCbCr`; the Xbox Series does so in SDR (and `YCbCr` in HDR). RGB
+lands in the same ARGB2101010 container as R (bits 20–29), G (10–19), B (0–9),
+limited range: dashboard black reads `72, 72, 72` instead of `64, 512, 512`.
+Decoding that as `YCbCr` turns the whole picture green with magenta highlights.
+
+The PQ HAL reports the encoding. `getCapturePointInfo(int id,
+EN_PQ_DIP_CAPTURE_POINT point, out RetCapturePointInfo)` is transaction 31;
+call it with id 0 and point 0 (other points return error 3). The reply, after
+the status header, is a non-null marker and size, the return code, then two
+more marker/size pairs before the fields `width, height, enColorFormat,
+u8pEngine, enDataRange, enColorSpace, enTransferCharacter, enMatrixCoef,
+u8Aid` (all `int`). The colorimetry fields use H.273 (CICP) code points:
+
+| Xbox Series X, 4K | enColorFormat | enDataRange | enColorSpace | enTransferCharacter | enMatrixCoef | input fps |
+| --- | --- | --- | --- | --- | --- | --- |
+| SDR dashboard, 120 Hz (RGB) | 0 | 0 | 9 | 1 (BT.709) | 1 | 120000 |
+| HDR calibration, 60 Hz (`YCbCr`) | 1 | 0 | 9 | 16 (PQ) | 9 (BT.2020 NCL) | 60000 |
+
+The backend treats `enColorFormat` 0 as RGB and anything else as `YCbCr`.
+
+The Xbox's Dolby Vision game mode (TV-led) reports `enColorFormat` 1,
+`enColorSpace` 9, `enMatrixCoef` 9 but `enTransferCharacter` 2 (unspecified).
+Capture point 0 still decodes cleanly as PQ BT.2020 `YCbCr`: hues match the
+output point, and it is less saturated than the decode by the same ratio as an
+SDR BT.709 input, because the output point holds panel-gamut drive values.
+
+### Accuracy, checked against an HDR10 test pattern
+
+A generated HDR10 clip (HEVC Main 10, PQ, BT.2020, flat full-screen patches
+with known 10-bit codes) played from USB in the Xbox Media Player app arrived
+at capture point 0 as HDR10 `YCbCr` (`enColorFormat` 1, transfer 16, matrix 9).
+Every captured component of a flat patch was a multiple of 8: the source point
+carries about 7 bits per component. Values landed within about ±10 codes of the
+encoded ones, with black at 72 instead of 64. Decoded with the backend's
+pipeline, the colour patches averaged 0.997 of the ideal saturation; the
+residual error is the quantisation (up to about 25° of hue on low-saturation
+patches), not a bias. Textured content dithers this out when the DIP
+downscales.
+Full-range RGB (the Xbox's "PC RGB" setting) is untested; both inputs above
+report `enDataRange` 0.
+
+`getSignalFormatData(int id, out ret[], out byte[] in, out byte[] out, out
+byte[] range)` holds `InputDataFormat`, `OutputDataFormat` and
+`InputDataRange` (names from the implementation's log strings) in element 1 of
+each array. It also tracks the encoding (input format 0 for RGB, 2 for the
+Xbox's HDR10 `YCbCr`) and briefly reads `4, 4, 2` during a mode switch. The
+proxy's transaction codes were read from the `movs r1, #code` before each
+`AIBinder_transact` in `vendor.mediatek.hardware.pq-V1-ndk.so`.
+
 ### Why the output point is dim with HDR
 
 With an HDR or Dolby Vision input, capture point 10 (and 9/13, which are
@@ -312,6 +364,7 @@ HyperHDR listed the TV as an active input at 60 fps.
   a 3840x2160 source.
 - HLG input, and what the PQ HAL reports for it. The backend decodes any
   non-zero HDR type as PQ.
+- Full-range RGB input, and which `enDataRange` value reports it.
 - Streaming mode (`startCapture` with a callback), which might lift capture
   point 0 to the full input rate. It needs a VINTF-stable callback binder.
 - Whether a normal installed app (`untrusted_app`) can reach the HAL. If not,

@@ -13,6 +13,8 @@ pub struct KmsCaptureOptions {
     /// Maximum output height. Aspect ratio is preserved and smaller inputs are
     /// never enlarged.
     pub max_output_height: u32,
+    /// HDR level, in nits, shown as SDR white when tone-mapping PQ or HLG.
+    pub hdr_white_nits: u32,
 }
 
 impl Default for KmsCaptureOptions {
@@ -20,6 +22,7 @@ impl Default for KmsCaptureOptions {
         Self {
             connector: None,
             max_output_height: DEFAULT_OUTPUT_HEIGHT,
+            hdr_white_nits: mtk_capture::convert::DEFAULT_HDR_WHITE_NITS,
         }
     }
 }
@@ -40,6 +43,8 @@ pub struct KmsCapture {
     #[cfg(target_os = "linux")]
     max_output_height: u32,
     #[cfg(target_os = "linux")]
+    hdr_white_nits: u32,
+    #[cfg(target_os = "linux")]
     backend: linux::LinuxKmsCapture,
 }
 
@@ -53,6 +58,7 @@ impl KmsCapture {
         let KmsCaptureOptions {
             connector,
             max_output_height,
+            hdr_white_nits,
         } = options;
         if max_output_height == 0 {
             return Err(CaptureError::Unavailable(
@@ -62,7 +68,7 @@ impl KmsCapture {
 
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = (connector, max_output_height);
+            let _ = (connector, max_output_height, hdr_white_nits);
             Err(CaptureError::Unavailable(format!(
                 "DRM/KMS capture only runs on Linux (requested {})",
                 device.display()
@@ -76,6 +82,7 @@ impl KmsCapture {
                 device,
                 connector,
                 max_output_height,
+                hdr_white_nits,
                 backend,
             })
         }
@@ -92,7 +99,11 @@ impl CaptureSource for KmsCapture {
 
         #[cfg(target_os = "linux")]
         self.backend
-            .capture(self.connector.as_deref(), self.max_output_height)
+            .capture(
+                self.connector.as_deref(),
+                self.max_output_height,
+                self.hdr_white_nits,
+            )
             .map_err(|error| {
                 CaptureError::Unavailable(format!("{}: {error}", self.device.display()))
             })
@@ -271,6 +282,7 @@ mod linux {
             &mut self,
             requested_connector: Option<&str>,
             max_output_height: u32,
+            hdr_white_nits: u32,
         ) -> Result<Frame, String> {
             // Re-enumerating here is intentional. DRM object and framebuffer IDs
             // are not stable across modesets or compositor replacement.
@@ -308,6 +320,7 @@ mod linux {
                     ReadbackOptions {
                         max_height: max_output_height,
                         transfer_function: active.transfer_function,
+                        hdr_white_nits,
                     },
                 )
                 .map_err(|error| {
