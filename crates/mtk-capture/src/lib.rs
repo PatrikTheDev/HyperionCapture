@@ -19,6 +19,8 @@ pub mod convert;
 
 use std::fmt;
 
+pub use convert::SourceEncoding;
+
 /// Default output width: enough for ambient lighting, cheap to read back.
 pub const DEFAULT_WIDTH: u32 = 160;
 /// Default output height.
@@ -45,9 +47,10 @@ pub enum CapturePoint {
     /// data (backlight boosted, LCD values lowered), so it captures dim.
     Output,
     /// The incoming signal before TV processing (HAL capture point 0, 10-bit
-    /// `YCbCr` in an ARGB2101010 container). The PQ HAL's HDR type selects the
-    /// decode: SDR as BT.709, HDR10 and Dolby Vision as PQ / BT.2020 tone-mapped
-    /// to SDR. Capture takes two input frames (30 fps for a 60 Hz input).
+    /// `YCbCr` or RGB in an ARGB2101010 container, as the HDMI source sent
+    /// it). The PQ HAL's HDR type and capture point info select the decode:
+    /// SDR as BT.709, HDR10 and Dolby Vision as PQ / BT.2020 tone-mapped to
+    /// SDR. Capture takes two input frames (30 fps for a 60 Hz input).
     Source,
 }
 
@@ -72,6 +75,9 @@ pub struct CaptureOptions {
     pub height: u32,
     /// Source frame size reported to the HAL; the full frame is cropped.
     pub source_size: (u32, u32),
+    /// HDR level, in nits, shown as SDR white when tone-mapping the source
+    /// point; within [`convert::HDR_WHITE_NITS_RANGE`].
+    pub hdr_white_nits: u32,
 }
 
 impl Default for CaptureOptions {
@@ -81,6 +87,7 @@ impl Default for CaptureOptions {
             width: DEFAULT_WIDTH,
             height: DEFAULT_HEIGHT,
             source_size: DEFAULT_SOURCE_SIZE,
+            hdr_white_nits: convert::DEFAULT_HDR_WHITE_NITS,
         }
     }
 }
@@ -111,6 +118,14 @@ impl CaptureOptions {
                 "source size must be non-zero".to_owned(),
             ));
         }
+        if !convert::HDR_WHITE_NITS_RANGE.contains(&self.hdr_white_nits) {
+            return Err(Error::InvalidOptions(format!(
+                "HDR white level {} nits must be between {} and {}",
+                self.hdr_white_nits,
+                convert::HDR_WHITE_NITS_RANGE.start(),
+                convert::HDR_WHITE_NITS_RANGE.end()
+            )));
+        }
         Ok(())
     }
 
@@ -137,32 +152,54 @@ pub enum FrameOrigin {
     /// The TV's processed picture.
     Output,
     /// The raw input, SDR, decoded as BT.709.
-    SourceSdr,
+    SourceSdr {
+        /// How the input's components were encoded.
+        encoding: SourceEncoding,
+    },
     /// The raw input, decoded as PQ / BT.2020 and tone-mapped. `hdr_type` is the
     /// PQ HAL's `EN_PQ_HDR_TYPE` (1 Dolby Vision, 2 HDR10/HDR10+ on the reference
     /// TV), or -1 when the PQ HAL couldn't be read and PQ was assumed.
     SourceHdr {
         /// Raw `EN_PQ_HDR_TYPE` value.
         hdr_type: i32,
+        /// How the input's components were encoded.
+        encoding: SourceEncoding,
     },
+}
+
+impl fmt::Display for SourceEncoding {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::YCbCr => "YCbCr",
+            Self::Rgb => "RGB",
+        })
+    }
 }
 
 impl fmt::Display for FrameOrigin {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Output => formatter.write_str("output point"),
-            Self::SourceSdr => formatter.write_str("source point, SDR"),
-            Self::SourceHdr { hdr_type: 1 } => formatter.write_str("source point, Dolby Vision"),
-            Self::SourceHdr { hdr_type: 2 } => formatter.write_str("source point, HDR10"),
-            Self::SourceHdr { hdr_type: -1 } => {
-                formatter.write_str("source point, PQ assumed (HDR type unavailable)")
-            }
-            Self::SourceHdr { hdr_type } => {
-                write!(
-                    formatter,
-                    "source point, HDR type {hdr_type} (decoded as PQ)"
-                )
-            }
+            Self::SourceSdr { encoding } => write!(formatter, "source point, SDR {encoding}"),
+            Self::SourceHdr {
+                hdr_type: 1,
+                encoding,
+            } => write!(formatter, "source point, Dolby Vision {encoding}"),
+            Self::SourceHdr {
+                hdr_type: 2,
+                encoding,
+            } => write!(formatter, "source point, HDR10 {encoding}"),
+            Self::SourceHdr {
+                hdr_type: -1,
+                encoding,
+            } => write!(
+                formatter,
+                "source point, {encoding}, PQ assumed (HDR type unavailable)"
+            ),
+            Self::SourceHdr { hdr_type, encoding } => write!(
+                formatter,
+                "source point, {encoding}, HDR type {hdr_type} (decoded as PQ)"
+            ),
         }
     }
 }

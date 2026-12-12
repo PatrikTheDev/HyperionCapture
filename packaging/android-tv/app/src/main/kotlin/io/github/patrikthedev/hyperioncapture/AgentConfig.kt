@@ -11,6 +11,8 @@ data class AgentConfig(
     val fps: Int,
     val capturePoint: String,
     val outputHeight: Int,
+    /** HDR level, in nits, shown as full SDR white when tone-mapping HDR input. */
+    val hdrWhiteNits: Int,
 ) {
     /** Returns why the configuration can't be used, or null when it is valid. */
     fun validationError(): String? = when {
@@ -21,6 +23,7 @@ data class AgentConfig(
         fps !in 1..60 -> "FPS must be 1-60."
         capturePoint !in CAPTURE_POINTS -> "Capture point must be auto, output or source."
         outputHeight !in 1..1080 -> "Output height must be 1-1080."
+        hdrWhiteNits !in 50..1000 -> "HDR white level must be 50-1000 nits."
         else -> null
     }
 
@@ -36,6 +39,7 @@ data class AgentConfig(
         "--fps", fps.toString(),
         "--mtk-capture-point", capturePoint,
         "--output-height", outputHeight.toString(),
+        "--hdr-white-nits", hdrWhiteNits.toString(),
     )
 
     fun save(context: Context) {
@@ -47,6 +51,7 @@ data class AgentConfig(
             .putInt(KEY_FPS, fps)
             .putString(KEY_POINT, capturePoint)
             .putInt(KEY_HEIGHT, outputHeight)
+            .putInt(KEY_HDR_WHITE, hdrWhiteNits)
             .apply()
     }
 
@@ -62,6 +67,7 @@ data class AgentConfig(
         const val KEY_FPS = "fps"
         const val KEY_POINT = "capture_point"
         const val KEY_HEIGHT = "output_height"
+        const val KEY_HDR_WHITE = "hdr_white_nits"
 
         val DEFAULT = AgentConfig(
             enabled = true,
@@ -71,6 +77,7 @@ data class AgentConfig(
             fps = 60,
             capturePoint = "auto",
             outputHeight = 180,
+            hdrWhiteNits = 203,
         )
 
         fun prefs(context: Context) = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -85,6 +92,7 @@ data class AgentConfig(
                 fps = p.getInt(KEY_FPS, DEFAULT.fps),
                 capturePoint = p.getString(KEY_POINT, DEFAULT.capturePoint).orEmpty(),
                 outputHeight = p.getInt(KEY_HEIGHT, DEFAULT.outputHeight),
+                hdrWhiteNits = p.getInt(KEY_HDR_WHITE, DEFAULT.hdrWhiteNits),
             )
         }
     }

@@ -27,13 +27,13 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use crate::convert::{Hdr10Converter, bgra8888_to_rgb8, sdr_bt709_to_rgb8};
-use crate::{CaptureOptions, CapturePoint, Error, FrameOrigin, RgbFrame};
+use crate::{CaptureOptions, CapturePoint, Error, FrameOrigin, RgbFrame, SourceEncoding};
 
 const SERVICE: &CStr = c"vendor.mediatek.hardware.capture.ICapture/default";
 const DESCRIPTOR: &CStr = c"vendor.mediatek.hardware.capture.ICapture";
 static CAPTURE_CLASS: OnceLock<usize> = OnceLock::new();
 
-// MediaTek picture-quality HAL, used only to read the input's HDR type.
+// MediaTek picture-quality HAL, used only to read how the input is encoded.
 const PQ_SERVICE: &CStr = c"vendor.mediatek.hardware.pq.IPq/default";
 const PQ_DESCRIPTOR: &CStr = c"vendor.mediatek.hardware.pq.IPq";
 static PQ_CLASS: OnceLock<usize> = OnceLock::new();
@@ -41,9 +41,14 @@ static PQ_CLASS: OnceLock<usize> = OnceLock::new();
 const PQ_TX_GET_HDR_TYPE: u32 = 34;
 /// `EN_PQ_HDR_TYPE` observed on the reference TV: 0 SDR, 1 Dolby Vision, 2 HDR10/HDR10+.
 const PQ_HDR_TYPE_SDR: i32 = 0;
+// getCapturePointInfo(int id, EN_PQ_DIP_CAPTURE_POINT point, out RetCapturePointInfo).
+const PQ_TX_GET_CAPTURE_POINT_INFO: u32 = 31;
+/// `enColorFormat` for RGB input. `YCbCr` inputs report non-zero values
+/// (1 for the Xbox's HDR10 output on the reference TV).
+const PQ_COLOR_FORMAT_RGB: i32 = 0;
 
-/// How often the input's HDR type is re-read in source/auto mode.
-const HDR_TYPE_REFRESH: Duration = Duration::from_secs(1);
+/// How often the input's HDR type and encoding are re-read in source/auto mode.
+const SIGNAL_REFRESH: Duration = Duration::from_secs(1);
 /// How long auto mode stays on the output point after the source point failed.
 const SOURCE_RETRY: Duration = Duration::from_secs(10);
 const DMA_HEAP: &CStr = c"/dev/dma_heap/mtk_dip_capture_uncached";
@@ -392,6 +397,53 @@ impl Hal {
     }
 }
 
+impl Hal {
+    /// Reads how the source capture point's components are encoded, from the
+    /// PQ HAL's `getCapturePointInfo(0, 0)`.
+    ///
+    /// The reply is `RetCapturePointInfo { int ret; { ST_CAPTURE_POINT_INFO {
+    /// width, height, enColorFormat, u8pEngine, enDataRange, enColorSpace,
+    /// enTransferCharacter, enMatrixCoef, u8Aid }, ... } }`, each parcelable
+    /// prefixed by a non-null marker and its size. Only the fields up to
+    /// `enColorFormat` are read.
+    fn source_encoding(&self) -> Result<SourceEncoding, Error> {
+        const CALL: &str = "getCapturePointInfo";
+        let reply = self.transact(CALL, PQ_TX_GET_CAPTURE_POINT_INFO, |w| {
+            w.i32(0)?;
+            w.i32(HAL_CAPTURE_POINT_SOURCE)
+        })?;
+        let parcelable_header = |reply: &Reply| -> Result<(), Error> {
+            match reply.i32(CALL)? {
+                1 => reply.i32(CALL).map(|_size| ()),
+                _ => Err(Error::Binder {
+                    call: CALL,
+                    detail: "null capture point info".to_owned(),
+                }),
+            }
+        };
+        parcelable_header(&reply)?;
+        match reply.i32(CALL)? {
+            0 => {}
+            code => return Err(Error::Hal { call: CALL, code }),
+        }
+        parcelable_header(&reply)?;
+        parcelable_header(&reply)?;
+        let _width = reply.i32(CALL)?;
+        let _height = reply.i32(CALL)?;
+        Ok(match reply.i32(CALL)? {
+            PQ_COLOR_FORMAT_RGB => SourceEncoding::Rgb,
+            _ => SourceEncoding::YCbCr,
+        })
+    }
+}
+
+/// How the input is encoded, as last read from the PQ HAL.
+#[derive(Clone, Copy, Debug)]
+struct InputSignal {
+    hdr_type: i32,
+    encoding: SourceEncoding,
+}
+
 impl Drop for Hal {
     fn drop(&mut self) {
         // SAFETY: releases the strong reference taken in `connect`, exactly once.
@@ -484,16 +536,16 @@ impl Drop for DmaBuffer {
 /// Deliberately neither `Send` nor `Sync`, like the KMS reader.
 pub struct Capture {
     hal: Hal,
-    /// PQ HAL for the input's HDR type; `None` when it isn't reachable, in which
-    /// case the source point is decoded as PQ.
+    /// PQ HAL for the input's HDR type and encoding; `None` when it isn't
+    /// reachable, in which case the source point is decoded as PQ `YCbCr`.
     pq: Option<Hal>,
     session_id: i32,
     options: CaptureOptions,
     buffer: DmaBuffer,
     staging: Vec<u8>,
     hdr10: Hdr10Converter,
-    /// Last HDR type read from the PQ HAL and when it was read.
-    hdr_type: Option<(i32, Instant)>,
+    /// Last input signal read from the PQ HAL and when it was read.
+    signal: Option<(InputSignal, Instant)>,
     /// Auto mode: use the output point until this time after a source failure.
     source_retry_at: Option<Instant>,
 }
@@ -530,6 +582,7 @@ impl Capture {
         let page = 4096;
         let len = (pixels * 4).div_ceil(page) * page;
         let buffer = DmaBuffer::allocate(len)?;
+        let hdr10 = Hdr10Converter::new(options.hdr_white_nits);
 
         let mut capture = Self {
             hal,
@@ -538,8 +591,8 @@ impl Capture {
             options,
             buffer,
             staging: Vec::with_capacity(len),
-            hdr10: Hdr10Converter::new(),
-            hdr_type: None,
+            hdr10,
+            signal: None,
             source_retry_at: None,
         };
         capture.session_id = capture.open_session()?;
@@ -589,34 +642,42 @@ impl Capture {
     }
 
     fn capture_source(&mut self) -> Result<RgbFrame, Error> {
-        let hdr_type = self.current_hdr_type();
+        let InputSignal { hdr_type, encoding } = self.current_signal();
         let pixel_count = self.grab(HAL_CAPTURE_POINT_SOURCE, FORMAT_ARGB2101010)?;
         let mut pixels = Vec::new();
         if hdr_type == PQ_HDR_TYPE_SDR {
-            sdr_bt709_to_rgb8(&self.staging, pixel_count, &mut pixels);
-            Ok(self.frame(pixels, FrameOrigin::SourceSdr))
+            sdr_bt709_to_rgb8(&self.staging, pixel_count, encoding, &mut pixels);
+            Ok(self.frame(pixels, FrameOrigin::SourceSdr { encoding }))
         } else {
-            self.hdr10.convert(&self.staging, pixel_count, &mut pixels);
-            Ok(self.frame(pixels, FrameOrigin::SourceHdr { hdr_type }))
+            self.hdr10
+                .convert(&self.staging, pixel_count, encoding, &mut pixels);
+            Ok(self.frame(pixels, FrameOrigin::SourceHdr { hdr_type, encoding }))
         }
     }
 
-    /// The input's HDR type, re-read from the PQ HAL at most once a second.
-    /// Without the PQ HAL, or when it fails, the input is treated as PQ (HDR).
-    fn current_hdr_type(&mut self) -> i32 {
+    /// The input's HDR type and encoding, re-read from the PQ HAL at most once
+    /// a second. Without the PQ HAL, or when a call fails, the input is
+    /// treated as PQ (HDR) and `YCbCr` respectively.
+    fn current_signal(&mut self) -> InputSignal {
         const ASSUME_PQ: i32 = -1;
         let Some(pq) = &self.pq else {
-            return ASSUME_PQ;
+            return InputSignal {
+                hdr_type: ASSUME_PQ,
+                encoding: SourceEncoding::YCbCr,
+            };
         };
         let now = Instant::now();
-        if let Some((hdr_type, read_at)) = self.hdr_type {
-            if now.duration_since(read_at) < HDR_TYPE_REFRESH {
-                return hdr_type;
+        if let Some((signal, read_at)) = self.signal {
+            if now.duration_since(read_at) < SIGNAL_REFRESH {
+                return signal;
             }
         }
-        let hdr_type = pq.hdr_type().unwrap_or(ASSUME_PQ);
-        self.hdr_type = Some((hdr_type, now));
-        hdr_type
+        let signal = InputSignal {
+            hdr_type: pq.hdr_type().unwrap_or(ASSUME_PQ),
+            encoding: pq.source_encoding().unwrap_or_default(),
+        };
+        self.signal = Some((signal, now));
+        signal
     }
 
     /// Arms one capture at `point`, waits for it, and copies the frame into

@@ -30,13 +30,18 @@ pub struct MediatekCapture {
 
 impl MediatekCapture {
     /// Validates the options and opens the first HAL session.
-    pub fn open(point: CapturePoint, output_height: u32) -> Result<Self, CaptureError> {
+    pub fn open(
+        point: CapturePoint,
+        output_height: u32,
+        hdr_white_nits: u32,
+    ) -> Result<Self, CaptureError> {
         let (width, height) =
             CaptureOptions::fit_height(mtk_capture::DEFAULT_SOURCE_SIZE, output_height);
         let options = CaptureOptions {
             point,
             width,
             height,
+            hdr_white_nits,
             ..CaptureOptions::default()
         };
         let session = Capture::open(options.clone()).map_err(|error| unavailable(&error))?;

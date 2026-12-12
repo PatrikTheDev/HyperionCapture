@@ -48,6 +48,13 @@ Run these from a computer that already has adb access to the TV.
    adb shell am start -n io.github.patrikthedev.hyperioncapture/.MainActivity --es host <hyperhdr-host>
    ```
 
+   To make HDR brighter or darker, set the HDR white level (default 203 nits;
+   lower is brighter). The app restarts the agent with the new value:
+
+   ```sh
+   adb shell am start -n io.github.patrikthedev.hyperioncapture/.MainActivity --ei hdr_white_nits 150
+   ```
+
    The allowlist entry lets the app start its foreground service from the boot
    broadcast. Without it the agent still starts, but nothing restarts it if it
    crashes.

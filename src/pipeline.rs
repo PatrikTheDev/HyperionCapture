@@ -84,11 +84,13 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             KmsCaptureOptions {
                 connector: cli.drm_connector,
                 max_output_height: cli.output_height.unwrap_or(KMS_DEFAULT_OUTPUT_HEIGHT),
+                hdr_white_nits: cli.hdr_white_nits,
             },
         )?),
         CaptureMethod::Mediatek => Box::new(MediatekCapture::open(
             cli.mtk_capture_point.into(),
             cli.output_height.unwrap_or(MEDIATEK_DEFAULT_OUTPUT_HEIGHT),
+            cli.hdr_white_nits,
         )?),
         CaptureMethod::TestPattern => Box::new(TestPatternCapture::new(cli.width, cli.height)),
     };
