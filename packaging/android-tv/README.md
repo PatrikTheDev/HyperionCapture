@@ -33,8 +33,9 @@ signed with the debug key; use your own key before distributing it.
 
 Run these from a computer that already has adb access to the TV.
 
-1. **USB debugging on.** Turning it on persistently starts adbd at every boot,
-   and adbd then also listens on TCP 5555:
+1. **USB debugging on.** Some TVs start adbd on TCP 5555 at every boot.
+   The TCL C8L G17 can keep USB debugging enabled and still lose TCP 5555.
+   Use the optional boot recovery below for that case.
 
    ```sh
    adb shell settings put global adb_enabled 1
@@ -82,6 +83,42 @@ Run these from a computer that already has adb access to the TV.
 
 5. **Firewall.** The TV must be able to open TCP 19400 (FlatBuffers) to the
    Hyperion/HyperHDR host.
+
+## Optional boot recovery on the TCL C8L
+
+Use only on a trusted home network. Port 5555 permits authenticated, unencrypted ADB access.
+Keep the TV's key authorization enabled. Do not expose the port to the internet.
+First configure capture, authorize the app's key and trust the home Wi-Fi network
+for Wireless debugging. After installing this build, the owner can opt in from
+an authorized ADB session with the following command.
+
+```sh
+adb shell pm grant --user 0 io.github.patrikthedev.hyperioncapture android.permission.WRITE_SECURE_SETTINGS
+```
+
+This is a broad permission. This build uses it to enable Wireless debugging temporarily
+when capture is configured, Wi-Fi is connected and localhost port 5555 refuses a
+connection after BOOT_COMPLETED. The app discovers the TV's own wireless ADB
+service and authenticates to loopback with the existing key. It requests TCP 5555
+and restores the Wireless debugging switch if it turned it on. No Mac or Pi login
+is involved. There are at most three attempts in ten minutes after the boot
+broadcast. After a successful connection the app leaves 5555 alone for this boot.
+Revoked keys, a new Wi-Fi network, or blocked boot broadcasts can require manual setup.
+
+To opt out, revoke the grant. This does not close an already open port.
+
+```sh
+adb shell pm revoke --user 0 io.github.patrikthedev.hyperioncapture android.permission.WRITE_SECURE_SETTINGS
+```
+
+For a connection-only check with Wireless debugging already on and the supervisor
+running, use the following commands. The check does not switch ports or request
+a new pairing. A successful check does not prove a cold boot.
+
+```sh
+adb shell dumpsys activity service io.github.patrikthedev.hyperioncapture/.SupervisorService --check-local-adb
+adb shell logcat -d -s CaptureBoot
+```
 
 ## Settings
 

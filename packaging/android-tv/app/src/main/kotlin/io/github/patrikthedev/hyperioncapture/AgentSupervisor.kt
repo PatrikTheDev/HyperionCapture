@@ -105,10 +105,18 @@ object AgentSupervisor {
 
     private fun tick() {
         val config = AgentConfig.load(appContext)
-        val adb = connection()
-        val pid = adb.run("pidof hyperion-capture || true")
         val error = config.validationError()
         val wanted = config.enabled && error == null
+        val adb = try {
+            connection()
+        } catch (e: Exception) {
+            if (wanted && generateSequence<Throwable>(e) { it.cause }.any { it is ConnectException }) {
+                BootRecovery.tryRestore(appContext)
+            }
+            throw e
+        }
+        BootRecovery.connected(appContext)
+        val pid = adb.run("pidof hyperion-capture || true")
 
         if (!wanted) {
             if (pid.isNotEmpty()) stopAgent(adb)
@@ -152,8 +160,13 @@ object AgentSupervisor {
         // the user to approve the key on first connection.
         val created = Dadb.create(ADB_HOST, ADB_PORT, keys, CONNECT_TIMEOUT_MS, SOCKET_TIMEOUT_MS)
         // The connection and key exchange happen on first use.
-        val user = created.shell("id -u").output.trim()
-        check(user == "2000") { "adb shell runs as uid $user, expected shell (2000)" }
+        try {
+            val user = created.shell("id -u").output.trim()
+            check(user == "2000") { "adb shell runs as uid $user, expected shell (2000)" }
+        } catch (e: Exception) {
+            runCatching { created.close() }
+            throw e
+        }
         dadb = created
         status = status.copy(adbConnected = true, adb = "Connected as shell")
         return created
