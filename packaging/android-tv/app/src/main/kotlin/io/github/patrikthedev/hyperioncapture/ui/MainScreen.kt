@@ -95,6 +95,7 @@ private data class CaptureMode(val id: String, val title: String, val detail: St
 private val CAPTURE_MODES = listOf(
     CaptureMode("auto", "Automatic", "Input signal with HDR detection; TV picture for menus and apps"),
     CaptureMode("source", "Input signal", "SDR, HDR10 and Dolby Vision decoded here, 30 fps"),
+    CaptureMode("ps5", "PS5", "Fast, corrected lighting on HDMI 3 with BT.2020 RGB, automatic elsewhere"),
     CaptureMode("output", "TV picture", "The panel image at 60 fps; dim with HDR input"),
 )
 
@@ -253,7 +254,7 @@ private fun headline(config: AgentConfig, status: AgentSupervisor.Status): Pair<
     config.validationError() != null -> (config.validationError() ?: "") to StatusColors.busy
     !status.adbConnected -> "Connecting to the TV's adb" to StatusColors.busy
     status.publishFailing -> "Can't reach ${config.host}" to MaterialThemeError
-    status.origin == "protected input (HDCP)" -> "Protected content: capture blocked" to StatusColors.busy
+    status.origin == "capture refused (HAL 31)" -> "TV refused capture (HAL 31)" to StatusColors.busy
     status.agentState == AgentState.Running -> "Streaming to Hyperion" to StatusColors.ok
     else -> "Starting the capture agent" to StatusColors.busy
 }
@@ -272,11 +273,12 @@ private fun logLine(line: String): String {
 
 private fun sourceLabel(status: AgentSupervisor.Status): String = when (status.origin) {
     null -> "Waiting for the first frame"
+    "output point, HDMI 3 compensated" -> "PS5 · HDMI 3"
     "output point" -> "TV picture"
     "source point, SDR" -> "Input signal · SDR"
     "source point, Dolby Vision" -> "Input signal · Dolby Vision"
     "source point, HDR10" -> "Input signal · HDR10"
-    "protected input (HDCP)" -> "Protected (HDCP): the TV refuses to capture it"
+    "capture refused (HAL 31)" -> "No frames · check the TV input"
     else -> status.origin.replaceFirstChar { it.uppercase() }
 }
 

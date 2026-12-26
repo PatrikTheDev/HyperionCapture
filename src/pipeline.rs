@@ -1,3 +1,5 @@
+mod live;
+
 use std::time::Duration;
 
 #[cfg(feature = "json-image")]
@@ -8,34 +10,34 @@ use tracing::{info, warn};
 
 use crate::{
     capture::{
-        CaptureSource, KMS_DEFAULT_OUTPUT_HEIGHT, KmsCapture, KmsCaptureOptions,
+        CaptureSource, Frame, KMS_DEFAULT_OUTPUT_HEIGHT, KmsCapture, KmsCaptureOptions,
         MEDIATEK_DEFAULT_OUTPUT_HEIGHT, MediatekCapture, TestPatternCapture,
     },
     cli::{CaptureMethod, Cli, HyperionTransport},
 };
 
 enum Publisher {
+    Live(live::Writer),
     Flatbuffers(FlatbufferClient),
     #[cfg(feature = "json-image")]
     JsonImage(HyperionClient),
 }
 
 impl Publisher {
-    async fn send_rgb8(
+    async fn publish(
         &mut self,
-        width: u32,
-        height: u32,
-        pixels: &[u8],
+        frame: Frame,
         duration_ms: u32,
     ) -> Result<(), Box<dyn std::error::Error>> {
         match self {
+            Self::Live(writer) => writer.submit(frame, duration_ms).map_err(Into::into),
             Self::Flatbuffers(client) => client
-                .send_rgb8(width, height, pixels, duration_ms)
+                .send_rgb8(frame.width(), frame.height(), frame.pixels(), duration_ms)
                 .await
                 .map_err(Into::into),
             #[cfg(feature = "json-image")]
             Self::JsonImage(client) => client
-                .send_rgb8(width, height, pixels, duration_ms)
+                .send_rgb8(frame.width(), frame.height(), frame.pixels(), duration_ms)
                 .await
                 .map_err(Into::into),
         }
@@ -55,7 +57,11 @@ fn open_publisher(cli: &Cli) -> Result<Publisher, Box<dyn std::error::Error>> {
             let mut config = FlatbufferConfig::new(host);
             config.port = cli.hyperion_flatbuffer_port;
             config.priority = cli.priority;
-            Publisher::Flatbuffers(FlatbufferClient::new(config)?)
+            if matches!(cli.capture, CaptureMethod::Mediatek) {
+                Publisher::Live(live::Writer::start(config)?)
+            } else {
+                Publisher::Flatbuffers(FlatbufferClient::new(config)?)
+            }
         }
         #[cfg(feature = "json-image")]
         HyperionTransport::JsonImage => {
@@ -88,7 +94,7 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             },
         )?),
         CaptureMethod::Mediatek => Box::new(MediatekCapture::open(
-            cli.mtk_capture_point.into(),
+            cli.mtk_capture_point,
             cli.output_height.unwrap_or(MEDIATEK_DEFAULT_OUTPUT_HEIGHT),
             cli.hdr_white_nits,
         )?),
@@ -129,7 +135,7 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                         // after the next tick so session switching cannot tear
                         // down the long-running service.
                         if capture_error.is_new(&error) {
-                            warn!(%error, "failed to capture frame; will re-enumerate and retry");
+                            warn!(%error, "failed to capture frame; will retry");
                         }
                         continue;
                     }
@@ -146,13 +152,13 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     );
                     reported_dimensions = Some(dimensions);
                 }
-                match publisher
-                    .send_rgb8(frame.width(), frame.height(), frame.pixels(), duration_ms)
-                    .await
-                {
+                match publisher.publish(frame, duration_ms).await {
                     Ok(()) if publish_error.cleared() => info!("publishing to Hyperion again"),
                     Ok(()) => {}
                     Err(error) => {
+                        // A dead writer needs a fresh agent. Ordinary network errors
+                        // are retried inside the writer without disturbing capture.
+                        if matches!(publisher, Publisher::Live(_)) { return Err(error); }
                         if publish_error.is_new(&error) {
                             warn!(%error, "failed to publish frame");
                         }

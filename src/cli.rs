@@ -138,6 +138,8 @@ impl CaptureMethod {
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
 pub enum MediatekCapturePoint {
+    /// Use compensated panel capture for HDMI 3 BT.2020 RGB on the TCL C8L, Auto elsewhere.
+    Ps5,
     /// Source when the input is shown, otherwise output (TV menus and apps).
     Auto,
     /// The TV's final picture at 60 FPS, including overlays; dim with HDR input.
@@ -150,7 +152,7 @@ pub enum MediatekCapturePoint {
 impl From<MediatekCapturePoint> for mtk_capture::CapturePoint {
     fn from(point: MediatekCapturePoint) -> Self {
         match point {
-            MediatekCapturePoint::Auto => Self::Auto,
+            MediatekCapturePoint::Auto | MediatekCapturePoint::Ps5 => Self::Auto,
             MediatekCapturePoint::Output => Self::Output,
             MediatekCapturePoint::Source => Self::Source,
         }

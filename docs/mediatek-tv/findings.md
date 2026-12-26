@@ -276,13 +276,14 @@ or app in front, `captureOnce` times out after 1 s (HAL error 19).
 
 ### Protected input and session leaks
 
-- **Error 31 means protected content.** With an Apple TV connected directly,
+- **Error 31 indicates a capture refusal.** With an Apple TV connected directly,
   `captureOnce` fails with `CaptureReturn` 31 (sub-HAL error 5) at every capture
   point, and the render HAL's `GetCaptureInfo` reports `bIsSecurity = 1`. TCL's
   own screenshot code treats 31 as "source is secure, cannot be captured". The
   same Apple TV through an HDMI splitter captures normally (`bIsSecurity = 0`),
-  presumably because of how the splitter negotiates HDCP. The agent reports
-  this as "protected input (HDCP)" and retries twice a second.
+  presumably because of how the splitter negotiates HDCP. A TCL C8L also
+  returned 31 while the PS5 and the active HDMI receiver both reported an
+  unencrypted link. The agent reports the HAL code and retries twice a second.
 - **The HAL keeps a killed client's session open.** Each `open` without a
   matching `close` uses up a session (IDs count up from `0x73000000`). After
   nine leaked sessions, every capture failed with error 31. The agent closes
@@ -360,8 +361,9 @@ HyperHDR listed the TV as an active input at 60 fps.
   is not a problem: protected movies from an Apple TV captured fine at 60 fps.
 - What `hwEngine` 2/3/4 select. (The output point includes the OSD layer;
   points 9 and 13 match 10, and 11 is a warmer, brighter variant.)
-- How capture point 0 behaves with a non-4K input: the backend always reports
-  a 3840x2160 source.
+- How capture point 0 behaves on hardware with a non-4K input. The agent
+  follows supported stable timings where `HDMI_INFO` is available, but
+  only the 4K path has been verified on the C8L.
 - HLG input, and what the PQ HAL reports for it. The backend decodes any
   non-zero HDR type as PQ.
 - Full-range RGB input, and which `enDataRange` value reports it.

@@ -642,7 +642,10 @@ impl Capture {
     }
 
     fn capture_source(&mut self) -> Result<RgbFrame, Error> {
-        let InputSignal { hdr_type, encoding } = self.current_signal();
+        let signal = self.current_signal();
+        let hdr_type = signal.hdr_type;
+        // Some TCL firmware exposes HDMI packing even when PQ metadata is unavailable.
+        let encoding = self.options.input_encoding.unwrap_or(signal.encoding);
         let pixel_count = self.grab(HAL_CAPTURE_POINT_SOURCE, FORMAT_ARGB2101010)?;
         let mut pixels = Vec::new();
         if hdr_type == PQ_HDR_TYPE_SDR {
@@ -739,7 +742,11 @@ impl Capture {
     fn set_capture_info(&self, capture_point: i32, format: i32) -> Result<(), Error> {
         const CALL: &str = "setCaptureInfo";
         let options = &self.options;
-        let (source_width, source_height) = options.source_size;
+        let (source_width, source_height) = if capture_point == HAL_CAPTURE_POINT_SOURCE {
+            options.input_size.unwrap_or(options.source_size)
+        } else {
+            options.source_size
+        };
         let as_i32 = |value: u32| i32::try_from(value).unwrap_or(i32::MAX);
         let fd = self.buffer.fd.as_raw_fd();
         let session_id = self.session_id;

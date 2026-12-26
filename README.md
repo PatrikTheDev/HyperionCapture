@@ -201,7 +201,7 @@ defaults to `mediatek`, so `--capture` can be omitted.
 
 | Option | Values | Notes |
 | --- | --- | --- |
-| `--mtk-capture-point` / `HYPERION_MTK_CAPTURE_POINT` | `auto` (default), `source`, `output` | See below. |
+| `--mtk-capture-point` / `HYPERION_MTK_CAPTURE_POINT` | `auto` (default), `source`, `output`, `ps5` | See below. |
 | `--output-height` / `HYPERION_OUTPUT_HEIGHT` | default 180 | Width follows 16:9, rounded to a multiple of 16. |
 | `--fps` / `HYPERION_FPS` | up to 60 | Capture blocks until the next frame, so 60 is the ceiling at `output`, 30 at `source`. |
 | `--hdr-white-nits` / `HYPERION_HDR_WHITE_NITS` | 50–1000, default 203 | HDR level shown as SDR white. Lower is brighter. |
@@ -220,20 +220,28 @@ defaults to `mediatek`, so `--capture` can be omitted.
 - **`auto`** uses `source` and falls back to `output` while the input isn't on
   screen (TV menus, the TV's own apps), retrying the source every 10 seconds.
   The agent logs which one it uses.
+- **`ps5`** uses the faster processed picture with a fixed colour correction
+  for a TCL C8L reporting RGB and `BT_2020_EC6` on HDMI 3. This matches the
+  tested console setup. It uses `auto` for other stable inputs. See the
+  [Android TV settings](packaging/android-tv/README.md#settings) for details.
+
+On TVs that expose MediaTek's `HDMI_INFO`, the agent uses stable HDMI timing
+and packing for source capture. This supplies the RGB or YCbCr layout even
+when the picture-quality HAL cannot report it. The panel crop stays unchanged.
 
 The DIP scales in hardware, but the result is read from uncached memory, so
 keep frames small. 160x90 costs 0.3 ms per frame and 640x360 about 4 ms; above
 that, reads limit the frame rate. At 60 fps and 160x90 the agent and the HAL
-each use about 3% of one core. Protected content over HDMI (HDCP, including
-Dolby Vision from an Apple TV) captures normally. DRM apps running on the TV
-itself have not been tested and may come back black.
+each use about 3% of one core. The TV can refuse capture with HAL error 31,
+including on protected content. DRM apps running on the TV itself have not
+been tested and may come back black.
 
 Started by hand like this, the process lives as long as the adb shell that
 started it. For a permanent setup that survives reboots, use the Android TV app
 in [`packaging/android-tv`](packaging/android-tv/README.md). It bundles the
-agent, starts it at boot through the TV's own adb, and restarts it when needed. Each HAL failure closes the session and the next
-tick reopens it, so a restarted HAL service or a temporarily refused source
-doesn't end the agent.
+agent, starts it at boot through the TV's own adb, and restarts it when needed.
+The agent retries error 31 in the same session and reopens the session after
+other HAL failures.
 
 ### Network
 
