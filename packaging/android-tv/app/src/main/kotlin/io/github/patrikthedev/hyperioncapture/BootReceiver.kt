@@ -14,7 +14,11 @@ import android.content.Intent
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         when (intent.action) {
-            Intent.ACTION_BOOT_COMPLETED, Intent.ACTION_MY_PACKAGE_REPLACED -> SupervisorService.start(context)
+            Intent.ACTION_BOOT_COMPLETED -> {
+                BootRecovery.arm(context)
+                SupervisorService.start(context)
+            }
+            Intent.ACTION_MY_PACKAGE_REPLACED -> SupervisorService.start(context)
         }
     }
 }

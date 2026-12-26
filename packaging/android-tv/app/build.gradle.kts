@@ -71,6 +71,12 @@ tasks.named("preBuild") { dependsOn(copyAgent) }
 
 dependencies {
     implementation("dev.mobile:dadb:2.0.0")
+    // Wireless ADB with the existing authorized key. Pairing is deliberately omitted.
+    implementation("com.github.MuntashirAkon:libadb-android:3.1.1") {
+        exclude(group = "com.github.MuntashirAkon.spake2-java")
+    }
+    implementation("org.bouncycastle:bcpkix-jdk15to18:1.81")
+    testImplementation("junit:junit:4.13.2")
 
     val composeBom = platform("androidx.compose:compose-bom:2025.10.01")
     implementation(composeBom)
