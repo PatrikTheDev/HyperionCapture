@@ -85,6 +85,12 @@ Run these from a computer that already has adb access to the TV.
 
 ## Settings
 
+With MediaTek capture and FlatBuffers, the agent acquires the next picture while
+waiting for the server's reply. Only the newest waiting frame is kept. The FPS
+slider sets a target. Check the HyperHDR instance counter for the actual rate,
+since WLED output can include repeated frames. A capture height of 72 gives
+128 × 72 lighting samples on a 16:9 input and leaves HDMI resolution unchanged.
+
 The settings screen is built with Compose for TV and Material 3 (`androidx.tv:tv-material`).
 The left pane shows live status: whether frames reach Hyperion, the current
 capture source (for example "Input signal · Dolby Vision"), the target, and the
@@ -94,9 +100,9 @@ source, and frame rate, resolution and priority as stepped sliders that move
 with left and right. Changes apply after a short pause, which restarts the
 agent.
 
-Protected (HDCP) input can't be captured: the screen then shows "Protected
-content: capture blocked", and capture resumes on its own when the protected
-source stops.
+When the TV refuses a frame with HAL error 31, the app reports "TV refused
+capture (HAL 31)" and retries. Protected video can cause this error. Some
+TCL firmware also reports it on unencrypted HDMI inputs.
 
 Every field can also be set from adb:
 
@@ -108,8 +114,14 @@ adb shell am start -n io.github.patrikthedev.hyperioncapture/.MainActivity \
 
 `capture_point` is `auto` (the default: the input signal with SDR/HDR10/Dolby
 Vision detection, falling back to the TV's picture for menus and TV apps),
-`source` (the input signal only, 30 fps) or `output` (the TV's final picture,
-60 fps, dim with HDR input). See the main README for details.
+`source` (the input signal only, 30 fps), `output` (the TV's final picture,
+60 fps, dim with HDR input), or `ps5` for this TCL C8L. PS5 mode uses faster
+processed capture with a fixed brightness and saturation correction only on
+stable HDMI 3 RGB with the BT_2020_EC6 colourimetry tag. This tag matches the
+tested PS5 and does not establish the transfer function on its own. Other
+stable inputs use Auto. The curve approximates this TV's lighting colours
+and cannot track every change in local dimming. Choose Automatic to undo it
+before reverting to an older APK. No TV picture settings are changed.
 
 ## Security
 

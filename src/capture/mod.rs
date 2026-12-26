@@ -1,4 +1,5 @@
 mod frame;
+mod hdmi;
 mod kms;
 mod mediatek;
 mod test_pattern;

@@ -21,7 +21,7 @@ data class AgentConfig(
         flatbufferPort !in 1..65_535 -> "FlatBuffers port must be 1-65535."
         priority !in 100..199 -> "Priority must be 100-199 for FlatBuffers."
         fps !in 1..60 -> "FPS must be 1-60."
-        capturePoint !in CAPTURE_POINTS -> "Capture point must be auto, output or source."
+        capturePoint !in CAPTURE_POINTS -> "Capture point must be auto, output, source or ps5."
         outputHeight !in 1..1080 -> "Output height must be 1-1080."
         hdrWhiteNits !in 50..1000 -> "HDR white level must be 50-1000 nits."
         else -> null
@@ -56,7 +56,7 @@ data class AgentConfig(
     }
 
     companion object {
-        val CAPTURE_POINTS = listOf("auto", "output", "source")
+        val CAPTURE_POINTS = listOf("auto", "output", "source", "ps5")
         private val HOST_PATTERN = Regex("^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$")
 
         private const val PREFS = "agent"

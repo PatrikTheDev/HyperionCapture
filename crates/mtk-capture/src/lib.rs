@@ -75,6 +75,10 @@ pub struct CaptureOptions {
     pub height: u32,
     /// Source frame size reported to the HAL; the full frame is cropped.
     pub source_size: (u32, u32),
+    /// Stable HDMI timing for the input point only. Output uses the panel size.
+    pub input_size: Option<(u32, u32)>,
+    /// Component packing of the stable HDMI input. Only affects source decoding.
+    pub input_encoding: Option<SourceEncoding>,
     /// HDR level, in nits, shown as SDR white when tone-mapping the source
     /// point; within [`convert::HDR_WHITE_NITS_RANGE`].
     pub hdr_white_nits: u32,
@@ -87,6 +91,8 @@ impl Default for CaptureOptions {
             width: DEFAULT_WIDTH,
             height: DEFAULT_HEIGHT,
             source_size: DEFAULT_SOURCE_SIZE,
+            input_size: None,
+            input_encoding: None,
             hdr_white_nits: convert::DEFAULT_HDR_WHITE_NITS,
         }
     }
@@ -113,7 +119,10 @@ impl CaptureOptions {
             )));
         }
         let (source_width, source_height) = self.source_size;
-        if source_width == 0 || source_height == 0 {
+        if source_width == 0
+            || source_height == 0
+            || matches!(self.input_size, Some((0, _) | (_, 0)))
+        {
             return Err(Error::InvalidOptions(
                 "source size must be non-zero".to_owned(),
             ));
@@ -237,9 +246,8 @@ pub enum Error {
         /// Status code or exception description.
         detail: String,
     },
-    /// The input is protected content (HDCP) and the capture engine refuses it
-    /// (`CaptureReturn` 31). This lasts as long as the protected source plays.
-    #[error("the input is protected (HDCP); the capture engine refuses it")]
+    /// The TV refused capture. Code 31 alone does not establish HDMI encryption.
+    #[error("TV refused capture (HAL 31)")]
     Protected,
     /// The HAL returned a non-zero `CaptureReturn` code.
     #[error("{call}: HAL returned error code {code}")]
